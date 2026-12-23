@@ -2,3 +2,5 @@ customtkinter
 playwright
 markdown
 fonttools
+pymupdf
+pypdf

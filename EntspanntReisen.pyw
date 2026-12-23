@@ -20,25 +20,36 @@ Entspannt Reisen 3.5 – Bahn-Lernplaner, KI-Zusammenfasser & Echtzeit-DB-Sync
     - Mittlere Regio-Verbindung = Enger-Bahn-Modus 📱 (KEIN Laptop! Nur Auswendiglernen/Pause)
     - Verpasster Anschluss (< 3 Min. Umstieg) = Automatisch +30 Min. Extra-Pause
     - Neue Verbindung wählen & alte löschen = Bisherige Zeit gilt als erledigt ✅
+• Lernblätter nur für die NÄCHSTE Reise (nicht für vergangene oder spätere Fahrten).
+• Machbarkeits-Check: Pro Fahrt höchstens ein Übungsblatt je Modul, und davon nur so viele Aufgaben,
+  wie ins Zeitbudget passen (Rest ⏭️ nächste Fahrt). Abgehakte Übungen ⇒ zugehöriger Vorlesungsstoff
+  gilt als erledigt; die passende Vorlesung zum offenen Blatt wird inhaltlich ermittelt.
+• Druck-Vorprüfung: Fehlerhafte Formeln/Diagramme der KI werden erkannt und von Claude korrigiert.
 """
 
 import base64
 import datetime
 import html
+import collections
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
+from html.entities import html5 as html5_entities
+from html.parser import HTMLParser
 import sys
 import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
+import zipfile
 import tkinter as tk
 from tkinter import messagebox
 import customtkinter as ctk
@@ -48,8 +59,26 @@ try:
     ctypes.windll.shcore.SetProcessDpiAwareness(1)
 except Exception:
     pass
+
+
+def load_local_paths():
+    """
+    Rechnerspezifische Pfade aus `.entspannt_pfade.json` neben dem Programm (steht in .gitignore, alle Angaben optional):
+    {"root": "Ordner mit den Vorlesungsordnern", "phone_dir": "Cloud-Ordner fürs Handy", "app_id": "Taskleisten-ID"}
+    """
+    path = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".entspannt_pfade.json")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+LOCAL_PATHS = load_local_paths()
+
 try:
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("winte.EntspanntReisen")
+    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(LOCAL_PATHS.get("app_id") or "EntspanntReisen")
 except Exception:
     pass
 
@@ -61,7 +90,7 @@ ctk.set_default_color_theme("blue")
 # --------------------------------------------------------------------------
 ROOT = os.path.dirname(os.path.abspath(__file__))
 if not os.path.exists(os.path.join(ROOT, "Marketing [V] (HWS 2026)")):
-    ROOT = r"C:\Users\winte\OneDrive - students.uni-mannheim.de\Desktop\uni"
+    ROOT = LOCAL_PATHS.get("root") or ROOT
 
 FONTS_DIR = os.path.join(ROOT, "fonts")
 
@@ -145,7 +174,7 @@ LIVE_POLL_INTERVAL_SEC = 60
 # Auswendiglern-Priorität für volle Züge (🧠 Stehplatz / Voll): 1. Wifo, 2. Marketing, 3. FGdI
 MEMO_PRIORITY = ["wifo", "marketing", "fgdi"]
 # Merksatz-PDF fürs Handy wird direkt in OneDrive gespeichert (synchronisiert aufs Handy)
-ONEDRIVE_PHONE_DIR = r"C:\Users\winte\OneDrive - students.uni-mannheim.de"
+ONEDRIVE_PHONE_DIR = LOCAL_PATHS.get("phone_dir") or ""
 WEEKDAY_FULL_DE = ["Montag", "Dienstag", "Mittwoch", "Donnerstag", "Freitag", "Samstag", "Sonntag"]
 
 GROUPS = [
@@ -205,60 +234,69 @@ def short_item_name(item_str):
     s = os.path.splitext(s)[0]
     m_w = re.match(r"^W(\d+)\b", s, re.I)
     if m_w:
-        return f"W{m_w.group(1)}"
+        return f"W{int(m_w.group(1)):02d}"
+    m_p = re.match(r"^P(\d+)\b", s, re.I) or re.search(r"Projekt(?:blatt)?[_\s-]*(\d+)", s, re.I)
+    if m_p:
+        return f"P{int(m_p.group(1)):02d}"
+    m_ub = re.match(r"^ub(\d+)\b", s, re.I)
+    if m_ub:
+        return f"UB {int(m_ub.group(1)):02d}"
+    m_ue = re.match(r"^(?:Ue|Übung)[_\s-]*(\d+)(?:\b|_)", s, re.I)
+    if m_ue:
+        return f"Übung {int(m_ue.group(1)):02d}"
+    m_tut = re.match(r"^Tutorium[_\s-]*(\d+)(?:\b|_)", s, re.I)
+    if m_tut:
+        return f"Tut {int(m_tut.group(1)):02d}"
     m_b = re.search(r"Blatt[_\s-]*(\d+)", s, re.I)
     if m_b:
         return f"B{int(m_b.group(1)):02d}"
-    m_p = re.search(r"Projekt(?:blatt)?[_\s-]*(\d+)", s, re.I)
-    if m_p:
-        return f"P{int(m_p.group(1)):02d}"
-    return s[:14]
+    return s[:16]
 
 DEFAULT_TRIP = {
-    "title": "Mannheim Hbf → Ulm Hbf (2× Umsteigen)",
-    "date": "06.11.2026",
-    "source": "Aus DB-Konto (bahn.de) geladen – Gemerkte Reise",
+    "title": "Hamburg Hbf → Kassel-Wilhelmshöhe (2× Umsteigen)",
+    "date": "01.01.2026",
+    "source": "Beispielreise (erfunden)",
     "extra_pause_min": 0,
     "extra_pause_after_leg": 0,
     "completed_group_ids": [],
     "legs": [
         {
-            "train": "S3",
+            "train": "RE 1",
             "type": "REGIO",
-            "from_station": "Mannheim Hbf",
-            "to_station": "Karlsruhe-Durlach",
-            "planned_dep": "12:30",
-            "planned_arr": "13:30",
-            "dep": "12:30",
-            "arr": "13:30",
+            "from_station": "Hamburg Hbf",
+            "to_station": "Uelzen",
+            "planned_dep": "09:00",
+            "planned_arr": "10:00",
+            "dep": "09:00",
+            "arr": "10:00",
             "duration_min": 60,
             "transfer_after_min": 7,
             "delay_min": 0,
             "mode": "focus",
         },
         {
-            "train": "RE1 (19017)",
+            "train": "RE 2",
             "type": "REGIO",
-            "from_station": "Karlsruhe-Durlach",
-            "to_station": "Stuttgart Hbf",
-            "planned_dep": "13:37",
-            "planned_arr": "14:27",
-            "dep": "13:37",
-            "arr": "14:27",
+            "from_station": "Uelzen",
+            "to_station": "Göttingen",
+            "planned_dep": "10:07",
+            "planned_arr": "10:57",
+            "dep": "10:07",
+            "arr": "10:57",
             "duration_min": 50,
             "transfer_after_min": 12,
             "delay_min": 0,
             "mode": "regio_memo",
         },
         {
-            "train": "RE5 (4221)",
+            "train": "RE 3",
             "type": "REGIO",
-            "from_station": "Stuttgart Hbf",
-            "to_station": "Ulm Hbf",
-            "planned_dep": "14:39",
-            "planned_arr": "15:43",
-            "dep": "14:39",
-            "arr": "15:43",
+            "from_station": "Göttingen",
+            "to_station": "Kassel-Wilhelmshöhe",
+            "planned_dep": "11:09",
+            "planned_arr": "12:13",
+            "dep": "11:09",
+            "arr": "12:13",
             "duration_min": 64,
             "transfer_after_min": 0,
             "delay_min": 0,
@@ -455,6 +493,60 @@ def format_trip_dropdown_label(trip, idx=None):
         prefix = f"{idx}. " if idx is not None else ""
         return f"{prefix}{date_lbl} ({dep_s}–{arr_s}) · {from_s} → {to_s} [{trains}]"
     return f"{date_lbl} · {(trip or {}).get('title', 'Reise')}"
+
+
+def trip_start_end_datetimes(trip):
+    """Abfahrt des ersten und (ggf. verspätete) Ankunft des letzten Zuges als datetime (Nachtfahrten berücksichtigt)."""
+    legs = (trip or {}).get("legs") or []
+    if not legs:
+        return None, None
+    dep = parse_hhmm_to_min(legs[0].get("dep") or legs[0].get("planned_dep"))
+    arr = parse_hhmm_to_min(legs[-1].get("arr") or legs[-1].get("planned_arr"))
+    if dep is None or arr is None:
+        return None, None
+    midnight = datetime.datetime.combine(parse_trip_date((trip or {}).get("date")), datetime.time())
+    start = midnight + datetime.timedelta(minutes=dep)
+    end = midnight + datetime.timedelta(minutes=arr)
+    if end <= start:
+        end += datetime.timedelta(days=1)
+    return start, end
+
+
+def find_next_trip(cfg, now=None):
+    """
+    Die nächste Reise = die früheste gespeicherte Fahrt, die noch nicht angekommen ist (läuft gerade oder kommt als
+    Nächstes). Vergangene Fahrten und spätere Fahrten werden ignoriert. Die aktuell gewählte Reise hat bei gleicher
+    Verbindung Vorrang (sie trägt Live-Verspätungen & Fortschritt).
+    """
+    now = now or datetime.datetime.now()
+    seen = set()
+    best = None
+    for t in [cfg.get("current_trip")] + list(cfg.get("saved_trips") or []):
+        if not isinstance(t, dict) or is_corrupted_trip(t):
+            continue
+        key = trip_identity_key(t)
+        if key in seen:
+            continue
+        seen.add(key)
+        start, end = trip_start_end_datetimes(t)
+        if end is None or end <= now:
+            continue
+        if best is None or start < best[0]:
+            best = (start, t)
+    return best[1] if best else None
+
+
+def select_next_trip(cfg):
+    """Stellt current_trip auf die nächste Reise um. Rückgabe: (nächste Reise oder None, wurde_gewechselt)."""
+    nxt = find_next_trip(cfg)
+    if not nxt:
+        return None, False
+    cur = cfg.get("current_trip") or {}
+    if trip_identity_key(nxt) == trip_identity_key(cur):
+        return cur, False
+    cfg["current_trip"] = json.loads(json.dumps(nxt))
+    ensure_planned_times(cfg["current_trip"])
+    return cfg["current_trip"], True
 
 
 def detect_trip_live_state(trip):
@@ -2391,19 +2483,94 @@ def natural_key(s):
     return [int(t) if t.isdigit() else t.lower() for t in re.split(r"(\d+)", s)]
 
 
+def is_valid_exercise_entry(grp, entry, full_path):
+    """Prüft, ob ein Ordner/eine Datei eine echte Übung ist (und keine Hilfs-/Lösungs-/Skriptdatei)."""
+    if not entry or entry.startswith("."):
+        return False
+    low = entry.lower()
+    if low.endswith((".bat", ".py", ".pyw", ".cmd", ".ps1", ".lnk", ".ini", ".db", ".log", ".json")):
+        return False
+    for p in DONE_PREFIXES + [OPEN_PREFIX]:
+        if entry.startswith(p):
+            base = entry[len(p):].strip()
+            break
+    else:
+        base = entry.strip()
+    blow = base.lower()
+    gid = (grp or {}).get("id", "")
+
+    if gid in ("marketing", "fgdi"):
+        if not (os.path.isfile(full_path) and blow.endswith(".pdf")):
+            return False
+        if re.search(r"(_lsg|^aufgabenskript|^orga|zusatzmaterial)", blow):
+            return False
+        return True
+    else:
+        if not os.path.isdir(full_path):
+            return False
+        if re.match(r"^(zusatzmaterial|probeklausur|altklausur|vorlesung|allgemein)", blow):
+            return False
+        return True
+
+
 def scan_group(grp):
     items = []
     pdir = grp["parent_dir"]
     if not os.path.isdir(pdir):
         return items
     for entry in os.listdir(pdir):
+        full = os.path.join(pdir, entry)
+        if not is_valid_exercise_entry(grp, entry, full):
+            continue
         done = next((p for p in DONE_PREFIXES if entry.startswith(p)), None)
         if done:
-            items.append({"name": entry[len(done):].strip(), "path": os.path.join(pdir, entry), "done": True})
+            items.append({"name": entry[len(done):].strip(), "path": full, "done": True})
         elif entry.startswith(OPEN_PREFIX):
-            items.append({"name": entry[len(OPEN_PREFIX):].strip(), "path": os.path.join(pdir, entry), "done": False})
+            items.append({"name": entry[len(OPEN_PREFIX):].strip(), "path": full, "done": False})
+        else:
+            base = entry.strip()
+            prefixed_name = OPEN_PREFIX + base
+            prefixed_path = os.path.join(pdir, prefixed_name)
+            if not os.path.exists(prefixed_path):
+                try:
+                    os.rename(full, prefixed_path)
+                    full = prefixed_path
+                except OSError:
+                    pass
+            items.append({"name": base, "path": full, "done": False})
     items.sort(key=lambda it: natural_key(it["name"]))
     return items
+
+
+def mark_exercise_done_on_disk(grp, item):
+    """Benennt eine offene Übung auf der Festplatte von '⬜ Name' (bzw. 'Name') in '☑️ Name' um."""
+    if not item or not grp:
+        return False, "Keine Übung ausgewählt."
+    pdir = grp.get("parent_dir", "")
+    base = item.get("name", "").strip()
+    cur_path = item.get("path", "")
+    if not cur_path or not os.path.exists(cur_path):
+        for cand in [OPEN_PREFIX + base, base] + [p + base for p in DONE_PREFIXES]:
+            cp = os.path.join(pdir, cand)
+            if os.path.exists(cp):
+                cur_path = cp
+                break
+    if not cur_path or not os.path.exists(cur_path):
+        return False, f"Pfad nicht gefunden: {base}"
+    done_prefix = DONE_PREFIXES[0]
+    new_path = os.path.join(pdir, done_prefix + base)
+    if os.path.normcase(cur_path) == os.path.normcase(new_path):
+        item["done"] = True
+        return True, f"„{base}“ ist bereits als erledigt (☑️) markiert."
+    try:
+        os.rename(cur_path, new_path)
+        item["path"] = new_path
+        item["done"] = True
+        return True, f"„{base}“ ({grp['module']}) im Ordner als erledigt (☑️) abgehakt!"
+    except PermissionError:
+        return False, f"„{base}“ ist gerade geöffnet (z. B. im PDF-Reader) und konnte nicht umbenannt werden."
+    except Exception as e:
+        return False, f"Umbenennen fehlgeschlagen: {e}"
 
 
 def next_open(grp):
@@ -2632,20 +2799,297 @@ def write_trip_calendar_ics(trip, schedule_blocks, allocations, active_jobs, out
 
 
 
+# --------------------------------------------------------------------------
+# Lernstoff-Umfang: Aufgaben des Blatts, erledigte Themen & passende Vorlesungen
+# --------------------------------------------------------------------------
+# Vorlesungsfolien der Programmier-Module. Faustregel des Nutzers: Ist Übung i abgehakt, ist der zugehörige
+# Vorlesungsstoff erledigt. Die Zuordnung Blatt ↔ Vorlesung ist aber NICHT 1:1 (z. B. PI W07 ↔ Vorlesung 07,
+# PI W06 ↔ 06b) – sie wird deshalb inhaltlich bestimmt (Textähnlichkeit + chronologische Reihenfolge).
+LECTURE_DIRS = {
+    "pi1": os.path.join(ROOT, "Praktische Informatik I [V] [1. PG] (HWS 2026)", "Vorlesung"),
+    "pp1_grosse_uebung": os.path.join(ROOT, "Programmierpraktikum I [V] (HWS 2026)", "Dateien"),
+    "pp1_projekt": os.path.join(ROOT, "Programmierpraktikum I [V] (HWS 2026)", "Dateien"),
+    "fgdi": os.path.join(ROOT, "Formale Grundlagen der Informatik [V] (HWS 2026)", "Vorlesungsfolien"),
+    "marketing": os.path.join(ROOT, "Marketing [V] (HWS 2026)", "Dateien", "Vorlesung"),
+    "wifo": os.path.join(ROOT, "IS 201 Wirtschaftsinformatik I- Einführung und Grundlagen [V] (HWS 2026)", "Vorlesung"),
+}
+CODING_GROUPS = ("pi1", "pp1_grosse_uebung", "pp1_projekt")
+MAX_LECTURE_FILES = 8
+MAX_LECTURE_BYTES = 15 * 1024 * 1024
+MAX_ZIP_TEXT_BYTES = 300 * 1024
+LECTURE_RELEVANCE_RATIO = 0.5
+
+_STOPWORDS = set("""
+aber alle allem allen aller alles also auch auf aus bei beim bis bitte dann dass dem den der des die dies diese
+diesem diesen dieser dieses doch dort durch eine einem einen einer eines einige etwa fuer gibt hier ihre jede
+jedem jeden jeder jedes kann kein keine muss nach nicht noch oder ohne sein sich sind soll sollen sowie ueber
+unter wann welche wenn werden wird wurde zwei drei aufgabe aufgaben uebung ubung blatt seite folie folien
+vorlesung beispiel beispiele universitat universitaet mannheim public static void return string class this true
+false null else while main system println
+""".split())
+_PDF_TEXT_CACHE = {}
+
+
+def pdf_plain_text(path, max_pages=60):
+    """Reiner Text einer PDF (PyMuPDF, sonst pypdf). Leerer String, wenn nicht lesbar."""
+    try:
+        key = (path, os.path.getmtime(path))
+    except OSError:
+        return ""
+    if key in _PDF_TEXT_CACHE:
+        return _PDF_TEXT_CACHE[key]
+    text = ""
+    try:
+        import pymupdf
+        try:
+            pymupdf.TOOLS.mupdf_display_errors(False)
+        except Exception:
+            pass
+        with pymupdf.open(path) as d:
+            text = " ".join(d[i].get_text() for i in range(min(len(d), max_pages)))
+    except Exception:
+        try:
+            from pypdf import PdfReader
+            r = PdfReader(path)
+            text = " ".join((pg.extract_text() or "") for pg in r.pages[:max_pages])
+        except Exception:
+            text = ""
+    # LaTeX-PDFs liefern Umlaute oft als "B¨ucher" → "Bücher"
+    text = re.sub(r"¨\s?([aouAOU])", lambda m: {"a": "ä", "o": "ö", "u": "ü", "A": "Ä", "O": "Ö", "U": "Ü"}[m.group(1)], text)
+    text = unicodedata.normalize("NFKC", text)  # Ligaturen wie "ﬁ" → "fi"
+    _PDF_TEXT_CACHE[key] = text
+    return text
+
+
+def _content_words(text):
+    s = unicodedata.normalize("NFKD", (text or "").replace("¨", ""))
+    s = "".join(c for c in s if not unicodedata.combining(c)).lower().replace("ß", "ss")
+    return [w for w in re.findall(r"[a-z]{4,}", s) if w not in _STOPWORDS]
+
+
+def _strip_status_prefix(name):
+    for p in DONE_PREFIXES + [OPEN_PREFIX]:
+        if name.startswith(p):
+            return name[len(p):].strip(), p != OPEN_PREFIX
+    return name.strip(), False
+
+
+def _first_int(s, default=999):
+    m = re.search(r"\d+", s or "")
+    return int(m.group(0)) if m else default
+
+
+def main_sheet_pdf(item):
+    """Die eigentliche Aufgabenstellung (ohne Lösung/Onepager/Folien der Großen Übung) eines Übungs-Ordners."""
+    p = item["path"]
+    if os.path.isfile(p):
+        return p if p.lower().endswith(".pdf") else None
+    if not os.path.isdir(p):
+        return None
+    pdfs = [f for f in sorted(os.listdir(p), key=natural_key)
+            if f.lower().endswith(".pdf") and not re.search(r"l(oe|ö)sung|onepager", f, re.I)]
+    cands = [f for f in pdfs if re.search(r"(ue|ü)bungsblatt|^(ue|ü)bung|^p\d+\b|projekt|blatt", f, re.I)] or pdfs[:1]
+    k = _first_int(item["name"], None)
+    if k is not None and len(cands) > 1:
+        pref = [f for f in cands if k in [int(x) for x in re.findall(r"\d+", f) if int(x) < 100]]
+        cands = pref or cands
+    return os.path.join(p, cands[0]) if cands else None
+
+
+def sheet_task_overview(item):
+    """Erkennt die Aufgaben eines Blatts: [{'num': '1', 'title': '…', 'parts': 'a–e'}], Seitenzahl."""
+    sp = main_sheet_pdf(item)
+    if not sp:
+        return [], 0
+    text = pdf_plain_text(sp)
+    try:
+        import pymupdf
+        with pymupdf.open(sp) as d:
+            pages = len(d)
+    except Exception:
+        pages = 0
+    tasks = collections.OrderedDict()
+    for m in re.finditer(r"Aufgabe\s+(\d+)\s*(\**)\s*[—–:\-]\s*([^\n]{3,90})", text):
+        num = m.group(1)
+        if num not in tasks:
+            title = re.sub(r"\s+", " ", m.group(3)).strip(" .:")
+            tasks[num] = {"num": num, "title": title + (" (Bonus/schwer)" if m.group(2) else ""), "parts": []}
+    for m in re.finditer(r"Aufgabe\s+(\d+)\s?([a-z])\)", text):
+        t = tasks.get(m.group(1))
+        if t is not None and m.group(2) not in t["parts"]:
+            t["parts"].append(m.group(2))
+    out = []
+    for t in tasks.values():
+        parts = sorted(t["parts"])
+        out.append({"num": t["num"], "title": t["title"],
+                    "parts": f"{parts[0]}–{parts[-1]}" if len(parts) > 1 else (parts[0] if parts else "")})
+    return out, pages
+
+
+def _all_sheet_items(grp):
+    """Alle Blatt-Ordner/PDFs eines Moduls (auch noch nicht markierte), chronologisch sortiert."""
+    items = [it for it in scan_group(grp) if main_sheet_pdf(it)]
+    items.sort(key=lambda it: (_first_int(it["name"]), natural_key(it["name"])))
+    return items
+
+
+def lecture_units(gid):
+    """Vorlesungs-Einheiten in Reihenfolge: Kapitel-Ordner (PI) bzw. einzelne Foliensätze (PP, FGdI, Marketing, Wifo)."""
+    base = LECTURE_DIRS.get(gid)
+    if not base or not os.path.isdir(base):
+        return []
+    units = []
+    for entry in sorted(os.listdir(base), key=natural_key):
+        low = entry.lower()
+        # Organisatorisches ("00 …", "Orga", "Überblick") überspringen; nur nummerierte Vorlesungseinheiten
+        if not re.search(r"\d", entry) or re.match(r"^0+\D", entry) or "orga" in low or "ueberblick" in low:
+            continue
+        full = os.path.join(base, entry)
+        if os.path.isdir(full):
+            files = [os.path.join(full, f) for f in sorted(os.listdir(full), key=natural_key)
+                     if f.lower().endswith(".pdf") and not f.startswith("Ohne_Anmerkungen")]
+        elif low.endswith(".pdf"):
+            files = [full]
+        else:
+            files = []
+        if files:
+            units.append({"name": os.path.splitext(entry)[0], "files": files})
+    return units
+
+
+def _tfidf_vectors(docs):
+    df = collections.Counter()
+    for d in docs:
+        df.update(set(d))
+    idf = {w: math.log((len(docs) + 1) / (n + 0.5)) for w, n in df.items()}
+
+    def vec(words):
+        c = collections.Counter(words)
+        v = {w: (1 + math.log(n)) * idf.get(w, 0.0) for w, n in c.items()}
+        norm = math.sqrt(sum(x * x for x in v.values())) or 1.0
+        return {w: x / norm for w, x in v.items()}
+    return vec
+
+
+def _monotone_alignment(sim):
+    """Ordnet jedem Blatt (Zeile) eine Vorlesungseinheit (Spalte) zu – nie rückwärts in der Reihenfolge."""
+    n_s, n_u = len(sim), len(sim[0])
+    best = [[0.0] * n_u for _ in range(n_s)]
+    back = [[0] * n_u for _ in range(n_s)]
+    best[0] = list(sim[0])
+    for i in range(1, n_s):
+        run_max, run_arg = -1e9, 0
+        for j in range(n_u):
+            if best[i - 1][j] > run_max:
+                run_max, run_arg = best[i - 1][j], j
+            best[i][j] = run_max + sim[i][j]
+            back[i][j] = run_arg
+    j = max(range(n_u), key=lambda x: best[n_s - 1][x])
+    path = [j]
+    for i in range(n_s - 1, 0, -1):
+        j = back[i][j]
+        path.append(j)
+    return list(reversed(path))
+
+
+def lecture_plan_for_item(grp, item):
+    """
+    Bestimmt für ein offenes Programmier-Blatt:
+    - relevante Vorlesungs-Einheiten (inhaltlich passend, noch nicht durch abgehakte Blätter abgedeckt)
+    - erledigte Einheiten (gehören zu abgehakten Blättern → nicht mehr bearbeiten)
+    - die Themen der abgehakten Blätter (damit die KI sie nicht erneut erklärt)
+    """
+    plan = {"relevant": [], "covered": [], "done_sheets": []}
+    sheets = _all_sheet_items(grp)
+    for it in sheets:
+        if it["done"]:
+            tasks, _ = sheet_task_overview(it)
+            plan["done_sheets"].append((it["name"], [t["title"] for t in tasks]))
+    units = lecture_units(grp["id"])
+    idx_open = next((i for i, s in enumerate(sheets) if s["name"] == item["name"]), None)
+    if not units or not sheets or idx_open is None:
+        return plan
+
+    unit_words = [_content_words(" ".join(pdf_plain_text(f) for f in u["files"])) for u in units]
+    vec = _tfidf_vectors(unit_words)
+    uvecs = [vec(w) for w in unit_words]
+    sim = []
+    for s in sheets:
+        sv = vec(_content_words(pdf_plain_text(main_sheet_pdf(s))))
+        sim.append([sum(x * uv.get(w, 0.0) for w, x in sv.items()) for uv in uvecs])
+    path = _monotone_alignment(sim)
+
+    def unit_range(i):
+        lo = path[i - 1] + 1 if i > 0 else 0
+        return set(range(lo, path[i] + 1)) or {path[i]}
+
+    covered = set()
+    for i, s in enumerate(sheets):
+        if s["done"]:
+            covered |= unit_range(i)
+    row = sim[idx_open]
+    cand = sorted(unit_range(idx_open) - covered)
+    if cand:
+        top = max(row[j] for j in cand)
+        relevant = [j for j in cand if top > 0 and row[j] >= LECTURE_RELEVANCE_RATIO * top]
+    else:
+        # Blatt teilt sich die Vorlesung mit einem erledigten Blatt → bestes noch offenes Kapitel, falls deutlich passend
+        open_units = [j for j in range(len(units)) if j not in covered]
+        top_all = max(row) if row else 0
+        relevant = [j for j in open_units if top_all > 0 and row[j] >= LECTURE_RELEVANCE_RATIO * top_all][:1]
+    plan["relevant"] = [units[j] for j in relevant]
+    plan["covered"] = [units[j]["name"] for j in sorted(covered)]
+    return plan
+
+
+def lecture_files_for_plan(plan):
+    files, total = [], 0
+    for u in plan.get("relevant", []):
+        for f in u["files"]:
+            try:
+                size = os.path.getsize(f)
+            except OSError:
+                continue
+            if len(files) >= MAX_LECTURE_FILES or total + size > MAX_LECTURE_BYTES:
+                return files
+            files.append(f)
+            total += size
+    return files
+
+
 def collect_files(item):
     p = item["path"]
     candidates = []
     if os.path.isfile(p):
         candidates = [p]
+        parent = os.path.dirname(p)
+        base_stem = os.path.splitext(item.get("name") or os.path.basename(p))[0]
+        # 1) FGdI: offizielle Musterlösung (z. B. ub01_lsg.pdf zu ⬜ ub01.pdf) automatisch beilegen
+        for lsg_cand in (f"{base_stem}_lsg.pdf", f"{OPEN_PREFIX}{base_stem}_lsg.pdf"):
+            lsg_path = os.path.join(parent, lsg_cand)
+            if os.path.isfile(lsg_path) and lsg_path not in candidates:
+                candidates.append(lsg_path)
+        # 2) Marketing: gemeinsames Aufgabenskript + passende Case-Study-PDFs automatisch beilegen
+        aufg_skript = os.path.join(parent, "Aufgabenskript_Uebungen_MfN_2026.pdf")
+        if os.path.isfile(aufg_skript) and aufg_skript not in candidates:
+            candidates.append(aufg_skript)
+        m_ue = re.match(r"^Ue(\d+)\b", base_stem, re.I)
+        if m_ue:
+            ue_num = m_ue.group(1)
+            case_dir = os.path.join(parent, "Zusatzmaterialien Case Study")
+            if os.path.isdir(case_dir):
+                for cfn in sorted(os.listdir(case_dir), key=natural_key):
+                    if cfn.lower().endswith(".pdf") and re.match(rf"^Ue0*{int(ue_num)}\b", cfn, re.I):
+                        candidates.append(os.path.join(case_dir, cfn))
     else:
         for dp, _, fns in os.walk(p):
             for fn in fns:
                 candidates.append(os.path.join(dp, fn))
-    candidates.sort(key=lambda x: natural_key(os.path.relpath(x, p) if os.path.isdir(p) else x))
+        candidates.sort(key=lambda x: natural_key(os.path.relpath(x, p)))
     files, total = [], 0
     for c in candidates:
         ext = os.path.splitext(c)[1].lower()
-        if ext != ".pdf" and ext not in TEXT_EXT:
+        if ext not in (".pdf", ".zip") and ext not in TEXT_EXT:
             continue
         try:
             size = os.path.getsize(c)
@@ -2660,15 +3104,45 @@ def collect_files(item):
     return files
 
 
-def stage_files(files, workdir):
+def _ascii_stem(stem):
+    stem = stem.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("Ä", "Ae") \
+               .replace("Ö", "Oe").replace("Ü", "Ue").replace("ß", "ss")
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_") or "datei"
+
+
+def _stage_zip(zip_path, workdir, label):
+    """Entpackt nur Quelltext-/Textdateien (z. B. Vorgaben & Musterlösungen in Java) aus einem ZIP."""
+    staged, total = [], 0
+    try:
+        with zipfile.ZipFile(zip_path) as zf:
+            for info in sorted(zf.infolist(), key=lambda i: natural_key(i.filename)):
+                fn = info.filename
+                ext = os.path.splitext(fn)[1].lower()
+                if info.is_dir() or "__MACOSX" in fn or ext not in TEXT_EXT:
+                    continue
+                if total + info.file_size > MAX_ZIP_TEXT_BYTES:
+                    break
+                stem = _ascii_stem(os.path.splitext(os.path.basename(fn))[0])
+                name = f"{label}__{stem[:40]}{ext}"
+                with zf.open(info) as src, open(os.path.join(workdir, name), "wb") as dst:
+                    shutil.copyfileobj(src, dst)
+                staged.append(name)
+                total += info.file_size
+    except Exception:
+        pass
+    return staged
+
+
+def stage_files(files, workdir, prefix=""):
     staged = []
     for i, f in enumerate(files, 1):
         base = os.path.basename(f)
         stem, ext = os.path.splitext(base)
-        stem = stem.replace("ä", "ae").replace("ö", "oe").replace("ü", "ue").replace("Ä", "Ae") \
-                   .replace("Ö", "Oe").replace("Ü", "Ue").replace("ß", "ss")
-        stem = re.sub(r"[^A-Za-z0-9._-]+", "_", stem).strip("_") or "datei"
-        name = f"{i:02d}_{stem[:60]}{ext.lower()}"
+        stem = _ascii_stem(stem)
+        if ext.lower() == ".zip":
+            staged.extend(_stage_zip(f, workdir, f"{prefix}{i:02d}_{stem[:30]}"))
+            continue
+        name = f"{prefix}{i:02d}_{stem[:60]}{ext.lower()}"
         shutil.copy2(f, os.path.join(workdir, name))
         staged.append(name)
     return staged
@@ -2677,14 +3151,88 @@ def stage_files(files, workdir):
 # --------------------------------------------------------------------------
 # Zeitangepasster KI-Prompt
 # --------------------------------------------------------------------------
-def build_prompt(grp, item, file_names, use_at_refs, allocation=None):
+WORDS_PER_MIN_FOCUS = 70   # Lernblatt mit Code & Lösungswegen, das im Zug durchgearbeitet wird
+WORDS_PER_MIN_MEMO = 55    # Handy-Lernblatt (Lesen & Einprägen)
+
+
+def study_word_budget(minutes, is_memo=False):
+    return int(max(15, minutes) * (WORDS_PER_MIN_MEMO if is_memo else WORDS_PER_MIN_FOCUS))
+
+
+def _study_scope_block(grp, item, study, mins, is_memo, is_coding):
+    """Prompt-Abschnitt: Machbarkeit (wie viel Stoff passt in die Fahrt?), erledigte Themen, passende Vorlesungen."""
+    study = study or {}
+    tasks = study.get("tasks") or []
+    pages = study.get("pages") or 0
+    words = study_word_budget(mins, is_memo)
+    if tasks:
+        task_lines = "\n".join(
+            f"  • Aufgabe {t['num']} – {t['title']}" + (f" (Teilaufgaben {t['parts']})" if t.get("parts") else "")
+            for t in tasks)
+        task_txt = f"Automatisch erkannte Aufgaben des Blatts ({pages} Seiten):\n{task_lines}"
+    else:
+        task_txt = "Ermittle die Aufgaben selbst aus der Aufgabenstellung."
+    if is_coding:
+        scope_rule = ("Höchstens EIN Übungsblatt pro Fahrt – nämlich genau dieses. Keinen Stoff aus anderen Blättern/Wochen "
+                      "vorziehen. Passt nicht das ganze Blatt in die Zeit, nur einen Teil davon einplanen.")
+        estimate = ("Richtwerte fürs Durcharbeiten im Zug: Verständnis-/Nachvollzieh-Teilaufgabe 4–8 Min., kleine "
+                    "Programmier-Teilaufgabe 8–15 Min., größere Implementierung inkl. Testen 20–35 Min.")
+    else:
+        scope_rule = "Nur diese eine Übung – keinen Stoff aus anderen Übungen vorziehen."
+        estimate = "Richtwerte: Definitions-/Verständnisfrage 3–6 Min., Rechen-/Transferaufgabe 8–15 Min."
+
+    block = f"""
+STOFFMENGE – ZUERST DIE MACHBARKEIT PRÜFEN (PFLICHT):
+- Netto-Lernzeit auf dieser Fahrt: **{mins} Minuten**. Plane REALISTISCH, nicht maximal – mehr Stoff passt nicht in die Fahrt.
+- {scope_rule}
+- {task_txt}
+- Schätze für jede (Teil-)Aufgabe ehrlich, wie lange das Durcharbeiten mit deinem Lernblatt dauert. {estimate}
+- Arbeite NUR die Aufgaben aus, deren Summe in {mins} Min. passt (wichtigste/klausurrelevanteste zuerst, sinnvolle Reihenfolge).
+  Alle übrigen Aufgaben erscheinen nur in der Machbarkeits-Tabelle als „⏭️ nächste Fahrt“ – NICHT ausarbeiten.
+- Umfang des gesamten Lernblatts: höchstens ca. **{words} Wörter** (Code zählt mit). Lieber weniger, dafür gründlich.
+"""
+    plan = study.get("plan") or {}
+    done_sheets = plan.get("done_sheets") or []
+    if done_sheets:
+        lines = "\n".join(f"  • {n}: {', '.join(ts) if ts else '(Themen siehe Blatt)'}" for n, ts in done_sheets)
+        block += f"""
+BEREITS ERLEDIGT (abgehakte Übungsblätter → der zugehörige Vorlesungsstoff ist ebenfalls erledigt):
+{lines}
+- Diese Themen NICHT erneut erklären oder üben – auch dann nicht, wenn sie in den Unterlagen vorkommen (z. B. Wiederholung
+  in den Folien der Großen Übung oder im Onepager). Höchstens ein Halbsatz als Querverweis, wenn es als Voraussetzung nötig ist.
+"""
+        if plan.get("covered"):
+            block += f"- Erledigte Vorlesungskapitel: {', '.join(plan['covered'])}.\n"
+    lec_names = study.get("lecture_names") or []
+    if lec_names:
+        rel = ", ".join(u["name"] for u in plan.get("relevant", []))
+        block += f"""
+VORLESUNGSFOLIEN ZU DIESEM BLATT (Dateien mit Präfix „VL“, automatisch inhaltlich zugeordnet: {rel}):
+- Prüfe selbst, welche dieser Folien das Blatt wirklich braucht, und nutze NUR diese als Theorie-Grundlage für den
+  Abschnitt „Theorie-Kern“ (so knapp wie möglich, nur was für die eingeplanten Aufgaben nötig ist).
+- Passt eine Folie inhaltlich nicht zum Blatt oder gehört sie zu einem erledigten Thema, ignoriere sie.
+"""
+    return block
+
+
+PRINT_FORMAT_RULES = """
+FORMAT-REGELN FÜR DEN PDF-DRUCK (sonst erscheinen Druckfehler):
+- Mermaid nur als ```mermaid mit `flowchart TD` oder `flowchart LR`; JEDE Knoten-Beschriftung in doppelten Anführungszeichen
+  (`A["Text (mit Klammern)"]`), Kanten-Beschriftung als `A -- "Text" --> B`; keine Semikolons, kein HTML, keine Leerzeilen im Diagramm.
+- `$...$` / `$$...$$` NUR für echte mathematische Formeln in gültiger LaTeX-Syntax. Code, Variablennamen, Ausdrücke wie
+  `n / 2` oder Geldbeträge gehören in `Backticks`, nicht in Dollarzeichen.
+- Code immer in ```java (bzw. passender Sprache) mit schließenden Backticks.
+"""
+
+
+def build_prompt(grp, item, file_names, use_at_refs, allocation=None, study=None):
     if use_at_refs:
         files_txt = "\n".join(f"@{n}" for n in file_names)
     else:
         files_txt = "\n".join(f"- {n}" for n in file_names)
 
     gid = grp.get("id", "")
-    is_coding = gid in ("pi1", "pp1_grosse_uebung", "pp1_projekt")
+    is_coding = gid in CODING_GROUPS
     is_business = gid in ("marketing", "wifo")
     is_fgdi = gid == "fgdi"
 
@@ -2716,8 +3264,11 @@ WICHTIG – ZEITBUDGET FÜR DIESE BAHNFAHRT:
 """
     else:
         mins = 45
+        is_memo = False
         t1, t2, t3 = 12, 20, 13
         time_instructions = ""
+
+    scope_block = _study_scope_block(grp, item, study, mins, is_memo, is_coding)
 
     if is_coding:
         subject_guide = """
@@ -2729,8 +3280,9 @@ DIDAKTISCHER FOKUS (PROGRAMMIEREN: Praktische Informatik / Programmierpraktikum)
   - `> **⚠️ Typische Klausur- & Code-Falle:** ...` (wird im PDF als rote Warn-Box gerendert)
   - `> **💡 Merksatz:** ...` (wird im PDF als gelbe Merksatz-Box gerendert)
 - Visualisiere Programmabläufe, Zeiger/Datenstrukturen oder Zustandsübergänge mindestens 1x als echtes Mermaid-Diagramm (````mermaid` mit `flowchart LR` oder `flowchart TD`, Knoten-Labels mit Sonderzeichen in Anführungszeichen setzen, z. B. `A["Start (init)"] --> B["Schleife"]`).
-- Zeige den Code VOLLSTÄNDIG (keine faulen Auslassungen wie `// TODO: hier implementieren`).
-- Kommentiere Code-Zeilen ausführlich und erkläre Zeile für Zeile, WAS dort geschieht und WARUM.
+- Zeige den Code der EINGEPLANTEN Aufgaben VOLLSTÄNDIG (keine faulen Auslassungen wie `// TODO: hier implementieren`).
+  Nutze vorhandene Vorgaben-/Lösungsdateien (Java-Dateien aus den ZIP-Archiven), damit der Code exakt zur Aufgabe passt.
+- Kommentiere die entscheidenden Code-Zeilen und erkläre, WAS dort geschieht und WARUM.
 """
     elif is_business:
         subject_guide = """
@@ -2764,50 +3316,55 @@ DIDAKTISCHER FOKUS:
 - Maximale Verständlichkeit, klare Gliederung, Mermaid-Übersichten und alltagsnahe Beispiele.
 """
 
-    return f"""Du bist ein exzellenter Universitätstutor und Didaktik-Experte. Erstelle eine perfekt auf eine Bahnfahrt abgestimmte,
-sehr ausführliche, glasklar verständliche Lernzusammenfassung auf Deutsch für die Übung „{item['name']}“ aus dem Modul „{grp['module']}“ ({grp['category']}).
-Die Zusammenfassung wird offline im Zug gelesen – sie muss komplett OHNE Vorlesungsfolien und OHNE Originaldateien aus sich selbst heraus verständlich sein.
-Das PDF darf und soll AUSFÜHRLICH UND LANG sein – kürze nichts weg!
+    return f"""Du bist ein exzellenter Universitätstutor und Didaktik-Experte. Erstelle ein genau auf DIESE Bahnfahrt zugeschnittenes,
+glasklar verständliches Lernblatt auf Deutsch für die Übung „{item['name']}“ aus dem Modul „{grp['module']}“ ({grp['category']}).
+Es wird offline im Zug durchgearbeitet – es muss OHNE Vorlesungsfolien und OHNE Originaldateien aus sich selbst heraus verständlich sein.
+Es enthält nur so viel Stoff, wie in der verfügbaren Zeit wirklich schaffbar ist.
 
 {time_instructions}
+{scope_block}
 {subject_guide}
-
+{PRINT_FORMAT_RULES}
 WICHTIGE ANTI-ABSCHNEIDE-REGELN (VOLLSTÄNDIGKEITS-GARANTIE):
 - Beginne DIREKT mit der Hauptüberschrift `# {item['name']} – {grp['module']}` in der ALLERERSTEN Zeile (kein Vorgeplänkel wie „Hier ist...“, kein Begrüßungstext, keine Triple-Backticks am Anfang).
 - Schließe am Ende NIEMALS mitten im Satz ab! Beende das Dokument IMMER mit dem Abschnitt `## 🏁 Zusammenfassung & Checkliste` und setze als allerletzte Zeile `---` gefolgt von `*Entspannt Reisen · Lernblatt vollständig abgeschlossen.*`.
 - Wenn Code oder Tabellen gezeigt werden, schließe alle Codeblöcke (```) und Tabellenzeilen sauber ab.
 
-Unterlagen (alle vollständig lesen, inkl. Lösungsdateien falls vorhanden):
+Unterlagen (Aufgabenstellung & Lösungen vollständig lesen; Vorlesungsfolien nur soweit für die eingeplanten Aufgaben nötig):
 {files_txt}
 
 Gliederung (Markdown):
 # {item['name']} – {grp['module']}
 
-> **🚆 Reise-Fokus ({mins} Min. Lernzeit):** 3-Schritte-Fahrplan für diese Übung (Was zuerst lesen, worauf bei den Aufgaben achten, was für den Regio-Abschnitt merken).
+> **🚆 Reise-Fokus ({mins} Min. Lernzeit):** 3-Schritte-Fahrplan für diese Fahrt (was zuerst, worauf bei den eingeplanten Aufgaben achten, was du dir merken solltest).
 
-## 🎯 Überblick & Kernthemen (⏱️ {t1} Min.)
-Worum geht es, Lernziele, theoretische Grundlagen kompakt, anschaulich und mit alltagsnahen Analogien erklärt.
+## 📏 Machbarkeits-Check
+Tabelle `| Aufgabe | Thema | geschätzte Zeit | Auf dieser Fahrt |` mit ALLEN Aufgaben des Blatts; letzte Spalte „✅ eingeplant“
+oder „⏭️ nächste Fahrt“. Darunter eine Zeile: „Eingeplant: X von {mins} Min.“ (X ≤ {mins}).
 
-## 📝 Aufgaben mit komplettem Lösungsweg (⏱️ {t2} Min.)
-Für JEDE Aufgabe aus den Unterlagen:
+## 🎯 Theorie-Kern (⏱️ {t1} Min.)
+Nur die Theorie, die für die eingeplanten Aufgaben nötig ist – kompakt, anschaulich, mit alltagsnahen Analogien.
+
+## 📝 Eingeplante Aufgaben mit komplettem Lösungsweg (⏱️ {t2} Min.)
+Für JEDE als „✅ eingeplant“ markierte Aufgabe (und nur für diese):
 - Kurze, verständliche Aufgabenstellung.
-- Schritt-für-Schritt-Lösungsweg mit ausführlicher Erklärung der Denkschritte.
+- Schritt-für-Schritt-Lösungsweg mit Erklärung der Denkschritte.
 - Bei Code: Vollständiger, lauffähiger Code mit erklärenden Kommentaren und Alltags-Analogie für komplexe Stellen.
 - Bei Rechnungen/Beweisen: Jeder Zwischenschritt mit LaTeX ($...$, $$...$$).
 
-## 🧮 Wichtige Formeln, Definitionen & Schemata (⏱️ {t3} Min.)
-- Alle Kernformeln oder Definitionen sauber aufgeführt und symbolgenau erklärt.
-- Strukturierte Übersicht / Mindmap-Baum oder Vergleichstabelle.
+## 🧮 Wichtige Definitionen & Schemata (⏱️ {t3} Min.)
+- Kernbegriffe/Formeln der eingeplanten Aufgaben, knapp und symbolgenau erklärt (gern als Vergleichstabelle).
 
 ## 📱 Regio-Spickkarten (Für Smartphone & volle Bahnen – OHNE Laptop zum Auswendiglernen!)
 *(Speziell für das Handy im vollen Zug: Merksätze, Begriffe & Blitz-Check!)*
-- **💡 Top-8 Merksätze & Merksprüche** (fettgedruckt, eingängig, ideal zum Auswendiglernen)
+- **💡 Top-5 Merksätze & Merksprüche** (fettgedruckt, eingängig, ideal zum Auswendiglernen)
 - **📖 Wichtige Begriffe & Definitionen** als Tabelle `| Begriff / Konzept | Definition & Alltags-Merksatz |`
-- **🧠 6 Schnell-Check-Fragen (mit kurzer Antwort direkt darunter)** zum stillen Selbsttest im Kopf.
+- **🧠 4 Schnell-Check-Fragen (mit kurzer Antwort direkt darunter)** zum stillen Selbsttest im Kopf.
 
 ## 🏁 Zusammenfassung & Checkliste
-- Die 3 wichtigsten Takeaways für die Klausur auf den Punkt gebracht.
+- Die 3 wichtigsten Takeaways auf den Punkt gebracht.
 - Kurze Checkliste („Das kann ich jetzt“).
+- „⏭️ Für die nächste Fahrt offen:“ Liste der nicht eingeplanten Aufgaben (oder „nichts – Blatt komplett“).
 
 ---
 *Entspannt Reisen · Lernblatt vollständig abgeschlossen.*
@@ -2911,19 +3468,65 @@ def run_cli(cmd, prompt, workdir, timeout=1200, min_len=200):
     return out
 
 
+def agy_private_dirs(workdir):
+    """Ordner des Benutzers, die agy nicht lesen darf: alles im Benutzerverzeichnis außer dem Zweig zum Arbeitsordner."""
+    def contains(parent, child):
+        parent, child = os.path.normcase(parent), os.path.normcase(child)
+        return child == parent or child.startswith(parent + os.sep)
+
+    target = os.path.realpath(workdir)
+    cur = os.path.realpath(os.path.expanduser("~"))
+    blocked = []
+    while contains(cur, os.path.dirname(target)) and os.path.normcase(cur) != os.path.normcase(os.path.dirname(target)):
+        for e in os.scandir(cur):
+            # realpath: Windows-Verknüpfungsordner wie "Lokale Einstellungen" zeigen sonst auf den Temp-Zweig selbst
+            real = os.path.realpath(e.path)
+            if os.path.isdir(real) and not contains(real, target):
+                blocked.append(real)
+        cur = os.path.join(cur, os.path.relpath(target, cur).split(os.sep)[0])
+    return sorted(set(blocked))
+
+
+def agy_readonly_settings(workdir):
+    """
+    Nur-Lese-Rechte für agy, gültig für genau diesen Aufruf. Lernunterlagen sind fremde Inhalte: Versteckte Anweisungen
+    in einem PDF dürfen weder Befehle ausführen noch Dateien schreiben, Webseiten öffnen oder private Ordner lesen.
+    Die Verbote stehen hier ausdrücklich, weil sonst die globale agy-Einstellung gilt (z. B. toolPermission
+    "always-proceed" = alles erlaubt).
+    """
+    return {
+        "toolPermission": "request-review",
+        "allowNonWorkspaceAccess": False,
+        "trustedWorkspaces": [],
+        "permissions": {
+            "allow": [f"read_file({os.path.realpath(workdir)})"],
+            "ask": [],
+            "deny": ["command(*)", "write_file(*)", "read_url(*)", "execute_url(*)", "download_url(*)", "mcp(*)"]
+                    + [f"read_file({d})" for d in agy_private_dirs(workdir)],
+        },
+    }
+
+
 def summarize_agy_cli(cfg, prompt, workdir, log, min_len=200):
     model = cfg.get("gemini_cli_model") or "gemini-4-argon-medium"
     if "argon" not in model and model in ("pro", "auto"):
         model = "gemini-4-argon-medium"
-    cmd = [
-        "agy",
-        "--add-dir", workdir,
-        "--model", model,
-        "--dangerously-skip-permissions",
-        "--print", prompt,
-    ]
-    log(f"   🤖 Antigravity CLI, Modell {model} (Gemini 4 Argon) läuft …")
-    return run_cli(cmd, "", workdir, timeout=1200, min_len=min_len)
+    # Als Datei übergeben, damit die Windows-Kommandozeile (max. 32 767 Zeichen) für den Prompt frei bleibt.
+    fd, settings_path = tempfile.mkstemp(prefix="er_agy_", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(agy_readonly_settings(workdir), f)
+        cmd = [
+            "agy",
+            "--add-dir", workdir,
+            "--model", model,
+            "--settings", settings_path,
+            "--print", prompt,
+        ]
+        log(f"   🤖 Antigravity CLI, Modell {model} (Gemini 4 Argon) läuft …")
+        return run_cli(cmd, "", workdir, timeout=1200, min_len=min_len)
+    finally:
+        os.unlink(settings_path)
 
 
 def summarize_gemini_cli(cfg, prompt, workdir, log, min_len=200):
@@ -2941,19 +3544,20 @@ def summarize_gemini_cli(cfg, prompt, workdir, log, min_len=200):
             log(f"   → Gemini CLI, Modell {m or 'Standard'} …")
             return run_cli(cmd, prompt, workdir, min_len=min_len)
         except Exception as e:
+            # Bewusst keine Wiederholung ohne "--approval-mode plan": Der Nur-Lese-Modus ist der Schutz vor
+            # versteckten Anweisungen in den Lernunterlagen.
             last = e
-            try:
-                cmd2 = [c for c in cmd if c not in ("--approval-mode", "plan")]
-                return run_cli(cmd2, prompt, workdir, min_len=min_len)
-            except Exception as e2:
-                last = e2
-                log(f"   ⚠ fehlgeschlagen: {str(e2)[:200]}")
+            log(f"   ⚠ fehlgeschlagen: {str(e)[:200]}")
     raise RuntimeError(f"Gemini CLI fehlgeschlagen: {last}")
 
 
+# Eigene Claude-Einstellungen, Hooks und MCP-Server bleiben außen vor, nicht erlaubte Werkzeuge werden abgelehnt.
+CLAUDE_CLI_SAFE_ARGS = ["--restricted", "--strict-mcp-config", "--permission-mode", "dontAsk"]
+
+
 def summarize_claude_cli(cfg, prompt, workdir, log, min_len=200):
-    cmd = claude_cli_entry() + ["-p", "--model", cfg.get("claude_cli_model") or "opus",
-                                "--allowedTools", "Read", "--output-format", "text"]
+    cmd = claude_cli_entry() + ["-p", "--model", cfg.get("claude_cli_model") or "opus", *CLAUDE_CLI_SAFE_ARGS,
+                                "--tools", "Read", "--allowedTools", "Read", "--output-format", "text"]
     log(f"   → Claude CLI, Modell {cfg.get('claude_cli_model') or 'opus'} …")
     return run_cli(cmd, prompt, workdir, min_len=min_len)
 
@@ -3037,11 +3641,41 @@ def summarize_claude_api(cfg, prompt, workdir, file_names, log):
     return "".join(b.get("text", "") for b in data.get("content", []) if b.get("type") == "text")
 
 
+def analyze_study_scope(grp, item, allocation, log):
+    """Machbarkeits-Analyse vor der KI: Aufgaben des Blatts, erledigte Themen, passende Vorlesungen."""
+    study = {"tasks": [], "pages": 0, "plan": {}, "lecture_files": []}
+    try:
+        study["tasks"], study["pages"] = sheet_task_overview(item)
+    except Exception:
+        pass
+    if grp["id"] in LECTURE_DIRS:
+        try:
+            study["plan"] = lecture_plan_for_item(grp, item)
+            study["lecture_files"] = lecture_files_for_plan(study["plan"])
+        except Exception as e:
+            log(f"   ⚠ Vorlesungs-Zuordnung nicht möglich: {e}")
+    mins = (allocation or {}).get("minutes", 45)
+    is_memo = bool(allocation and (allocation.get("is_phone_memo") or allocation.get("mode") == "regio_memo"))
+    n_tasks = len(study["tasks"])
+    task_txt = f"{n_tasks} Aufgabe(n) auf {study['pages']} Seiten" if n_tasks else "Aufgaben werden von der KI ermittelt"
+    log(f"   📏 Machbarkeit: {task_txt} · Budget {mins} Min. → max. ca. {study_word_budget(mins, is_memo)} Wörter, "
+        f"KI plant nur, was in die Zeit passt (Rest ⏭️ nächste Fahrt).")
+    plan = study["plan"]
+    if plan.get("relevant"):
+        log("   📚 Passende Vorlesung: " + ", ".join(u["name"] for u in plan["relevant"])
+            + f" ({len(study['lecture_files'])} Foliensatz/-sätze)")
+    if plan.get("covered"):
+        log(f"   ☑️ Durch abgehakte Übungen erledigt (wird ausgelassen): {len(plan['covered'])} Vorlesungskapitel "
+            f"({plan['covered'][0]} … {plan['covered'][-1]})")
+    return study
+
+
 def summarize(cfg, grp, item, log, allocation=None):
     files = collect_files(item)
     if not files:
         raise RuntimeError("Keine PDFs/Textdateien in dieser Übung gefunden.")
     log(f"   {len(files)} Datei(en): " + ", ".join(os.path.basename(f) for f in files))
+    study = analyze_study_scope(grp, item, allocation, log)
     providers = detect_providers(cfg)
     avail = [p[0] for p in providers if p[2]]
     order = avail if cfg["provider"] == "auto" else [cfg["provider"]]
@@ -3050,19 +3684,21 @@ def summarize(cfg, grp, item, log, allocation=None):
     workdir = tempfile.mkdtemp(prefix="entspannt_reisen_")
     try:
         names = stage_files(files, workdir)
+        study["lecture_names"] = stage_files(study["lecture_files"], workdir, prefix="VL")
+        names = names + study["lecture_names"]
         errors = []
         for pid in order:
             try:
                 if pid == "agy_cli":
-                    md = summarize_agy_cli(cfg, build_prompt(grp, item, names, True, allocation), workdir, log)
+                    md = summarize_agy_cli(cfg, build_prompt(grp, item, names, True, allocation, study), workdir, log)
                 elif pid == "gemini_cli":
-                    md = summarize_gemini_cli(cfg, build_prompt(grp, item, names, True, allocation), workdir, log)
+                    md = summarize_gemini_cli(cfg, build_prompt(grp, item, names, True, allocation, study), workdir, log)
                 elif pid == "claude_cli":
-                    md = summarize_claude_cli(cfg, build_prompt(grp, item, names, False, allocation), workdir, log)
+                    md = summarize_claude_cli(cfg, build_prompt(grp, item, names, False, allocation, study), workdir, log)
                 elif pid == "gemini_api":
-                    md = summarize_gemini_api(cfg, build_prompt(grp, item, names, False, allocation), workdir, names, log)
+                    md = summarize_gemini_api(cfg, build_prompt(grp, item, names, False, allocation, study), workdir, names, log)
                 elif pid == "claude_api":
-                    md = summarize_claude_api(cfg, build_prompt(grp, item, names, False, allocation), workdir, names, log)
+                    md = summarize_claude_api(cfg, build_prompt(grp, item, names, False, allocation, study), workdir, names, log)
                 else:
                     continue
                 md = clean_markdown(md)
@@ -3082,24 +3718,77 @@ def summarize(cfg, grp, item, log, allocation=None):
 # --------------------------------------------------------------------------
 HTML_TEMPLATE = """<!DOCTYPE html><html lang="de"><head><meta charset="utf-8">
 <title>{title}</title>
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css">
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/github-dark.min.css">
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js"
- onload="renderMathInElement(document.body,{{delimiters:[{{left:'$$',right:'$$',display:true}},{{left:'\\[',right:'\\]',display:true}},{{left:'$',right:'$',display:false}},{{left:'\\(',right:'\\)',display:false}}],throwOnError:false}});"></script>
-<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js"
- onload="if(window.hljs){{hljs.highlightAll();}}"></script>
-<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js"></script>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.css" integrity="sha384-nB0miv6/jRmo5UMMR1wu3Gz6NLsoTkbqJghGIsx//Rlm+ZU03BU6SQNC66uf4l5+" crossorigin="anonymous">
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/styles/github-dark.min.css" integrity="sha384-wH75j6z1lH97ZOpMOInqhgKzFkAInZPPSPlZpYKYTOqsaizPvhQZmAtLcPKXpLyH" crossorigin="anonymous">
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/katex.min.js" integrity="sha384-7zkQWkzuo3B5mTepMUcHkMB5jZaolc2xDwL6VFqjFALcbeS9Ggm/Yr2r3Dy4lfFg" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.11/dist/contrib/auto-render.min.js" integrity="sha384-43gviWU0YVjaDtb/GhzOouOXtZMP/7XUzwPTstBeZFe/+rCMvRwr4yROQP43s0Xk" crossorigin="anonymous"></script>
+<script defer src="https://cdn.jsdelivr.net/gh/highlightjs/cdn-release@11.9.0/build/highlight.min.js" integrity="sha384-F/bZzf7p3Joyp5psL90p/p89AZJsndkSoGwRpXcZhleCWhd8SnRuoYo4d0yirjJp" crossorigin="anonymous"></script>
+<script src="https://cdn.jsdelivr.net/npm/mermaid@10.9.1/dist/mermaid.min.js" integrity="sha384-WmdflGW9aGfoBdHc4rRyWzYuAjEmDwMdGdiPNacbwfGKxBW/SO6guzuQ76qjnSlr" crossorigin="anonymous"></script>
 <script>
-document.addEventListener("DOMContentLoaded", function() {{
+// Reihenfolge: 1. KaTeX (Mermaid & Code ausgenommen) → 2. Syntax-Highlighting → 3. Mermaid (vorher geprüft).
+// Fehlerhafte Formeln/Diagramme werden NICHT als rote Fehlermeldung gedruckt, sondern als Klartext/Code gezeigt
+// und im versteckten #er-render-report gesammelt (wird von Python per --dump-dom ausgelesen).
+var ER_MERMAID_CFG = {{
+  startOnLoad: false,
+  theme: "neutral",
+  securityLevel: "strict",
+  flowchart: {{ useMaxWidth: true, htmlLabels: true, curve: "basis" }}
+}};
+if (window.mermaid) {{ mermaid.initialize(ER_MERMAID_CFG); }}
+window.__erErrors = [];
+function erReport(done) {{
+  var r = document.getElementById("er-render-report");
+  if (!r) {{ r = document.createElement("div"); r.id = "er-render-report"; r.style.display = "none"; document.body.appendChild(r); }}
+  r.textContent = JSON.stringify(window.__erErrors);
+  r.setAttribute("data-done", done ? "1" : "0");
+}}
+window.addEventListener("load", async function() {{
+  erReport(false);
+  try {{
+    if (window.renderMathInElement) {{
+      renderMathInElement(document.body, {{
+        delimiters: [
+          {{left: "$$", right: "$$", display: true}},
+          {{left: "\\\\[", right: "\\\\]", display: true}},
+          {{left: "$", right: "$", display: false}},
+          {{left: "\\\\(", right: "\\\\)", display: false}}
+        ],
+        ignoredClasses: ["mermaid", "mermaid-box", "er-raw"],
+        throwOnError: false
+      }});
+    }}
+  }} catch (e) {{ window.__erErrors.push({{kind: "katex", src: "", msg: String(e)}}); }}
+  document.querySelectorAll(".katex-error").forEach(function(el) {{
+    var src = el.textContent;
+    window.__erErrors.push({{kind: "katex", src: src.slice(0, 300), msg: (el.getAttribute("title") || "").slice(0, 300)}});
+    var plain = document.createElement("code");
+    plain.className = "er-raw";
+    plain.textContent = src;
+    el.replaceWith(plain);
+  }});
+  try {{ if (window.hljs) {{ hljs.highlightAll(); }} }} catch (e) {{}}
   if (window.mermaid) {{
-    mermaid.initialize({{
-      startOnLoad: true,
-      theme: "neutral",
-      securityLevel: "loose",
-      flowchart: {{ useMaxWidth: true, htmlLabels: true, curve: "basis" }}
-    }});
+    mermaid.initialize(ER_MERMAID_CFG);
+    var ok = [];
+    var nodes = Array.prototype.slice.call(document.querySelectorAll("div.mermaid"));
+    for (var i = 0; i < nodes.length; i++) {{
+      var el = nodes[i];
+      var src = el.textContent;
+      try {{
+        await mermaid.parse(src);
+        ok.push(el);
+      }} catch (e) {{
+        window.__erErrors.push({{kind: "mermaid", src: src.slice(0, 600), msg: String((e && e.message) || e).slice(0, 300)}});
+        var pre = document.createElement("pre");
+        pre.className = "er-raw";
+        pre.textContent = src;
+        el.parentNode.replaceChild(pre, el);
+      }}
+    }}
+    try {{ if (ok.length) {{ await mermaid.run({{nodes: ok}}); }} }}
+    catch (e) {{ window.__erErrors.push({{kind: "mermaid", src: "", msg: String((e && e.message) || e).slice(0, 300)}}); }}
   }}
+  erReport(true);
 }});
 </script>
 <style>
@@ -3163,6 +3852,76 @@ blockquote.callout-def {{ border-left: 5px solid #0284c7; background: #f0f9ff; c
 
 MATH_RE = re.compile(r"(\$\$.+?\$\$|\\\[.+?\\\]|\\\(.+?\\\)|(?<![\\$])\$(?!\s)[^$\n]+?(?<!\s)\$)", re.S)
 MERMAID_BLOCK_RE = re.compile(r"```mermaid\s*\n(.*?)```", re.S | re.I)
+LIST_AFTER_TEXT_RE = re.compile(r"^((?![ \t]*(?:[*+-]|\d+\.)[ \t])[ \t]{0,3}[^\s>|#][^\n]*)\n(?=[ \t]{0,3}(?:[*+-]|\d+\.)[ \t])", re.M)
+
+
+class _SafeHtml(HTMLParser):
+    """
+    Lässt nur harmloses HTML durch (Positivliste). Alles andere – script, iframe, on…-Attribute, fremde Bilder,
+    javascript:-Links – wird als sichtbarer Text ausgegeben oder weggelassen. Der Markdown-Text stammt von der KI und
+    kann Inhalte aus fremden PDFs enthalten, das Ergebnis wird aber mit aktivem JavaScript im Browser gerendert.
+    """
+    TAGS = frozenset("""a abbr b blockquote br caption code dd del details div dl dt em h1 h2 h3 h4 h5 h6 hr i img ins kbd
+        li mark ol p pre s small span strong sub summary sup table tbody td tfoot th thead tr u ul""".split())
+    VOID = frozenset(("br", "hr", "img"))
+
+    def __init__(self):
+        super().__init__(convert_charrefs=False)
+        self.out = []
+
+    @staticmethod
+    def _text(s):
+        return s.replace("<", "&lt;").replace(">", "&gt;")
+
+    @staticmethod
+    def _attr_ok(tag, name, value):
+        if name == "class":
+            return re.fullmatch(r"[\w -]+", value) is not None
+        if name == "href" and tag == "a":
+            return re.match(r"(?:https?://|mailto:|#)", value, re.I) is not None
+        if name == "src" and tag == "img":
+            return re.match(r"data:image/(?:png|jpeg|gif|webp);base64,", value, re.I) is not None
+        if name == "style" and tag in ("td", "th"):
+            return re.fullmatch(r"\s*text-align:\s*(?:left|right|center);?\s*", value) is not None
+        if name in ("colspan", "rowspan", "start"):
+            return value.isdecimal()
+        return name in ("title", "alt") or (name == "open" and tag == "details")
+
+    def handle_starttag(self, tag, attrs):
+        if tag not in self.TAGS:
+            self.out.append(self._text(self.get_starttag_text() or ""))
+            return
+        good = [(k, v or "") for k, v in attrs if self._attr_ok(tag, k, v or "")]
+        if tag == "img" and not any(k == "src" for k, _ in good):
+            self.out.append(html.escape(dict(attrs).get("alt") or ""))
+            return
+        self.out.append("<" + tag + "".join(f' {k}="{html.escape(v)}"' for k, v in good) + ">")
+
+    def handle_startendtag(self, tag, attrs):
+        self.handle_starttag(tag, attrs)
+        if tag in self.TAGS and tag not in self.VOID:
+            self.out.append(f"</{tag}>")
+
+    def handle_endtag(self, tag):
+        if tag in self.VOID:
+            return
+        self.out.append(f"</{tag}>" if tag in self.TAGS else f"&lt;/{self._text(tag)}&gt;")
+
+    def handle_data(self, data):
+        self.out.append(self._text(data))
+
+    def handle_entityref(self, name):
+        self.out.append(f"&{name};" if name + ";" in html5_entities else f"&amp;{name}")
+
+    def handle_charref(self, name):
+        self.out.append(f"&#{name};")
+
+
+def sanitize_html(fragment):
+    parser = _SafeHtml()
+    parser.feed(fragment)
+    parser.close()
+    return "".join(parser.out)
 
 
 def markdown_to_html(md_text):
@@ -3184,6 +3943,8 @@ def markdown_to_html(md_text):
     chunks = re.split(r"(```.*?```|`[^`\n]+`)", md_no_mermaid, flags=re.S)
     for i in range(0, len(chunks), 2):
         chunks[i] = MATH_RE.sub(protect, chunks[i])
+        # Python-Markdown erkennt eine Liste nur nach einer Leerzeile – sonst würde "* 1a …" wörtlich gedruckt
+        chunks[i] = LIST_AFTER_TEXT_RE.sub(r"\1\n\n", chunks[i])
     protected = "".join(chunks)
     try:
         import markdown
@@ -3224,7 +3985,7 @@ def markdown_to_html(md_text):
         return f"<blockquote{cls}>{inner}</blockquote>"
 
     body = re.sub(r"<blockquote>(.*?)</blockquote>", style_blockquote, body, flags=re.S)
-    return body
+    return sanitize_html(body)
 
 
 def extract_regio_pocket_markdown(md_text):
@@ -3248,7 +4009,7 @@ def render_schedule_html(trip, schedule_blocks):
         <div class="{cls}">
             <div style="display:flex;justify-content:space-between;font-weight:bold;color:#0f172a;font-size:11pt;">
                 <span>{html.escape(b.get('title', ''))}</span>
-                <span style="color:#0284c7;">⏱️ {html.escape(b.get('time', ''))} ({b.get('duration_min', 0)} Min.)</span>
+                <span style="color:#0284c7;">⏱️ {html.escape(b.get('time', ''))} ({html.escape(str(b.get('duration_min', 0)))} Min.)</span>
             </div>
             <div style="font-size:9.5pt;color:#475569;margin-top:2px;">{html.escape(b.get('subtitle', ''))}</div>
             <div style="font-size:9.5pt;color:#0f172a;margin-top:4px;">👉 <b>Empfehlung:</b> {html.escape(b.get('advice', ''))}</div>
@@ -3305,6 +4066,159 @@ def html_to_pdf(full_html_doc, out_pdf):
         shutil.copyfile(p, out_pdf)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+RENDER_REPORT_RE = re.compile(r'<div id="er-render-report"[^>]*data-done="(\d)"[^>]*>(.*?)</div>', re.S)
+
+
+def render_check_markdown(md_text):
+    """
+    Rendert das Lernblatt testweise im Headless-Browser (gleiches Template wie das PDF) und liest den
+    versteckten Fehlerbericht aus. Rückgabe: Liste der Druckfehler (Mermaid/KaTeX) oder None, falls die
+    Prüfung selbst nicht möglich war (kein Browser, kein Netz für die CDN-Skripte …).
+    """
+    browser = find_browser()
+    if not browser:
+        return None
+    doc = HTML_TEMPLATE.format(title="Render-Check", body=markdown_to_html(md_text))
+    tmp = tempfile.mkdtemp(prefix="er_check_")
+    try:
+        h = os.path.join(tmp, "doc.html")
+        with open(h, "w", encoding="utf-8") as f:
+            f.write(doc)
+        cmd = [browser, "--headless=new", "--disable-gpu", "--no-first-run",
+               f"--user-data-dir={os.path.join(tmp, 'profile')}", "--virtual-time-budget=25000",
+               "--dump-dom", "file:///" + h.replace("\\", "/")]
+        p = subprocess.run(cmd, capture_output=True, timeout=180, creationflags=NO_WINDOW)
+        dom = (p.stdout or b"").decode("utf-8", "replace")
+        m = RENDER_REPORT_RE.search(dom)
+        if not m or m.group(1) != "1":
+            return None
+        return json.loads(html.unescape(m.group(2)) or "[]")
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _format_render_errors(errors, limit=12):
+    lines = []
+    for i, e in enumerate(errors[:limit], 1):
+        kind = "Mermaid-Diagramm" if e.get("kind") == "mermaid" else "KaTeX-Formel"
+        lines.append(f"{i}. {kind}: {e.get('msg', '')}\n   Quelltext:\n{e.get('src', '')}")
+    return "\n\n".join(lines)
+
+
+def repair_markdown_with_claude(cfg, md_text, errors, log):
+    """Lässt Gemini 4 Argon (bzw. verfügbare Ersatz-KI) gezielt nur die Stellen korrigieren, die beim Drucken Fehler erzeugen."""
+    err_block = _format_render_errors(errors)
+    base_rules = f"""Das folgende Markdown-Lernblatt wird mit KaTeX (Formeln in $...$ / $$...$$) und Mermaid 10 (```mermaid) zu einem PDF gerendert.
+Beim Rendern sind diese Fehler aufgetreten:
+
+{err_block}
+
+Aufgabe: Korrigiere AUSSCHLIESSLICH die fehlerhaften Formeln/Diagramme, sodass sie fehlerfrei rendern. Inhalt, Reihenfolge,
+Überschriften und alle übrigen Zeilen bleiben exakt gleich.
+- Mermaid: nur `flowchart TD` oder `flowchart LR`, jede Knoten-Beschriftung in doppelten Anführungszeichen (A["Text (mit Klammern)"]),
+  Kanten-Beschriftungen als -- "Text" -->, keine Semikolons/HTML im Label, keine leeren Zeilen im Diagramm.
+- KaTeX: gültige LaTeX-Syntax; normale Dollar-Beträge oder Code gehören in `Backticks`, nicht in $...$.
+Gib das VOLLSTÄNDIGE korrigierte Markdown aus – ohne Einleitung, ohne Kommentar, ohne umschließende ```markdown-Fences."""
+
+    inline_prompt = f"""{base_rules}
+
+----- MARKDOWN BEGINN -----
+{md_text}
+----- MARKDOWN ENDE -----
+"""
+    order = []
+    if agy_cli_entry():
+        order.append("agy_cli")
+    if claude_cli_entry():
+        order.append("claude_cli")
+    if cfg.get("anthropic_api_key") or os.environ.get("ANTHROPIC_API_KEY"):
+        order.append("claude_api")
+    if gemini_cli_entry() and gemini_cli_logged_in():
+        order.append("gemini_cli")
+    if not order:
+        raise RuntimeError("Keine KI für die automatische Druck-Korrektur verfügbar.")
+    last = None
+    for pid in order:
+        try:
+            if pid == "agy_cli":
+                wdir = tempfile.mkdtemp(prefix="er_repair_")
+                try:
+                    md_file = os.path.join(wdir, "lernblatt.md")
+                    with open(md_file, "w", encoding="utf-8") as wf:
+                        wf.write(md_text)
+                    agy_prompt = f"{base_rules}\n\nLies die Datei @lernblatt.md vollständig ein und gib das korrigierte Markdown direkt aus."
+                    log(f"   🩺 Gemini 4 Argon korrigiert {len(errors)} Druckfehler …")
+                    fixed = summarize_agy_cli(cfg, agy_prompt, wdir, log, min_len=200)
+                finally:
+                    shutil.rmtree(wdir, ignore_errors=True)
+            elif pid == "claude_cli":
+                cmd = claude_cli_entry() + ["-p", "--model", cfg.get("claude_cli_model") or "opus", *CLAUDE_CLI_SAFE_ARGS,
+                                            "--tools", "", "--output-format", "text"]
+                log(f"   🩺 Claude ({cfg.get('claude_cli_model') or 'opus'}) korrigiert {len(errors)} Druckfehler …")
+                fixed = run_cli(cmd, inline_prompt, tempfile.gettempdir(), timeout=900, min_len=200)
+            elif pid == "claude_api":
+                log(f"   🩺 Claude API korrigiert {len(errors)} Druckfehler …")
+                fixed = summarize_claude_api(cfg, inline_prompt, tempfile.gettempdir(), [], log)
+            else:
+                log(f"   🩺 Gemini CLI korrigiert {len(errors)} Druckfehler …")
+                fixed = summarize_gemini_cli(cfg, inline_prompt, tempfile.gettempdir(), log, min_len=200)
+            fixed = clean_markdown(fixed)
+            if len(fixed) < 0.8 * len(md_text):
+                raise RuntimeError("Korrigierte Fassung ist unvollständig (zu kurz).")
+            return fixed
+        except Exception as e:
+            last = e
+    raise RuntimeError(f"Automatische Druck-Korrektur fehlgeschlagen: {last}")
+
+
+def ensure_render_clean(cfg, md_text, log):
+    """
+    Prüft, ob das Lernblatt fehlerfrei druckt. Bei Druckfehlern übernimmt Gemini 4 Argon (bzw. Ersatz-KI) die Korrektur.
+    Gelingt das nicht, bleiben die betroffenen Stellen im PDF lesbar als Code (statt roter Fehlermeldungen).
+    Rückgabe: (markdown, Hinweis-Text für den Provider-Namen oder "")
+    """
+    errors = render_check_markdown(md_text)
+    if errors is None:
+        log("   ℹ️ Druck-Vorprüfung nicht möglich (Browser/Netz) – überspringe.")
+        return md_text, ""
+    if not errors:
+        log("   ✅ Druck-Vorprüfung: Formeln & Diagramme fehlerfrei.")
+        return md_text, ""
+    n_m = sum(1 for e in errors if e.get("kind") == "mermaid")
+    n_k = len(errors) - n_m
+    log(f"   ⚠ Druck-Vorprüfung: {n_m} Diagramm- und {n_k} Formel-Fehler gefunden.")
+    try:
+        fixed = repair_markdown_with_claude(cfg, md_text, errors, log)
+    except Exception as e:
+        log(f"   ⚠ {e} – fehlerhafte Stellen werden als Klartext gedruckt.")
+        return md_text, ""
+    errors2 = render_check_markdown(fixed)
+    if errors2 is not None and len(errors2) >= len(errors):
+        log("   ⚠ Korrektur brachte keine Verbesserung – behalte Original (Fehlerstellen als Klartext).")
+        return md_text, ""
+    rest = f" ({len(errors2)} Reststelle(n) als Klartext)" if errors2 else ""
+    log(f"   ✅ Druckfehler automatisch behoben{rest}.")
+    return fixed, " + Druckkorrektur"
+
+
+# Gespeicherte Lernblätter werden nur wiederverwendet, wenn Format-Version UND Zeitbudget passen
+# (ein für 55 Min. geplantes Blatt passt nicht in eine 30-Min.-Fahrt).
+SUMMARY_FORMAT_VERSION = 4
+SUMMARY_META_RE = re.compile(r"<!-- entspannt-reisen v=(\d+) min=(\d+) -->")
+
+
+def summary_meta_comment(allocation):
+    return f"\n\n<!-- entspannt-reisen v={SUMMARY_FORMAT_VERSION} min={(allocation or {}).get('minutes', 45)} -->\n"
+
+
+def cached_summary_matches(md_text, allocation):
+    m = SUMMARY_META_RE.search(md_text or "")
+    return bool(m and int(m.group(1)) == SUMMARY_FORMAT_VERSION
+                and int(m.group(2)) == int((allocation or {}).get("minutes", 45)))
 
 
 def write_pdf(md_text, out_pdf, grp, provider, allocation=None):
@@ -3455,6 +4369,12 @@ class App:
     def __init__(self, root: ctk.CTk):
         self.root = root
         self.cfg = load_config()
+        # Ist die gewählte Reise schon vorbei, automatisch auf die nächste anstehende Fahrt springen
+        cur_start, cur_end = trip_start_end_datetimes(self.cfg.get("current_trip"))
+        if cur_end is not None and cur_end <= datetime.datetime.now():
+            _, switched = select_next_trip(self.cfg)
+            if switched:
+                save_config(self.cfg)
         self.busy = False
         root.title("Entspannt Reisen")
         try:
@@ -3893,10 +4813,10 @@ class App:
         self.btn_toggle_sync.pack(side="right")
         HoverTooltip(self.btn_toggle_sync, "Zwischen synchronem Zug-Timer und manuellem Countdown umschalten")
 
-        # Gekürzte, prägnante Hauptüberschrift ("Zug 1/3 (S3): Mannheim Hbf → Karlsruhe-Durlach (55 Min. Netto-Lernzeit)")
+        # Gekürzte, prägnante Hauptüberschrift ("Zug 1/3 (RE 1): Hamburg Hbf → Uelzen (55 Min. Netto-Lernzeit)")
         self.lbl_current_block_title = ctk.CTkLabel(
             timer_card,
-            text="Zug 1/3 (S3): Mannheim Hbf → Karlsruhe-Durlach (55 Min. Netto-Lernzeit)",
+            text="Zug 1/3 (RE 1): Hamburg Hbf → Uelzen (55 Min. Netto-Lernzeit)",
             font=ctk.CTkFont(FONT_HEAD, 18, "bold"),
             text_color="#dde2e9",
             wraplength=900,
@@ -4009,6 +4929,23 @@ class App:
             height=26,
             width=110,
         ).pack(side="right")
+
+        # 1-Klick-Schnell-Download: NotebookLM-Upload-Paket (Lernvideos inkl. Abbildungs-Regie & Podcasts)
+        self.btn_notebooklm_dl = ctk.CTkButton(
+            s_head,
+            text=self.NOTEBOOKLM_DL_TEXT,
+            command=self.download_notebooklm_bundle,
+            font=ctk.CTkFont(FONT_BODY, 11, "bold"),
+            fg_color="transparent",
+            text_color="#dde2e9",
+            hover_color="#262e39",
+            border_width=1,
+            border_color="#3a4350",
+            corner_radius=13,
+            height=26,
+            width=160,
+        )
+        self.btn_notebooklm_dl.pack(side="right", padx=(0, 8))
 
         self.live_schedule_frame = ctk.CTkFrame(sched_card, fg_color="transparent")
         self.live_schedule_frame.pack(fill="x", padx=20, pady=(0, 18))
@@ -4285,6 +5222,7 @@ class App:
         cur = self.cfg.get("current_trip") or DEFAULT_TRIP
         raw_list = [cur] + (self.cfg.get("saved_trips") or [])
         today_s = datetime.date.today().strftime("%d.%m.%Y")
+        now_dt = datetime.datetime.now()
         for t in raw_list:
             if isinstance(t, dict) and not is_corrupted_trip(t):
                 title = str(t.get("title") or "")
@@ -4296,6 +5234,17 @@ class App:
                 if k not in seen:
                     seen.add(k)
                     all_candidates.append(t)
+        # Wenn bevorstehende Fahrten existieren, vergangene Fahrten ausblenden (außer sie ist gerade aktiv gewählt)
+        upcoming = []
+        for t in all_candidates:
+            _, end_dt = trip_start_end_datetimes(t)
+            if end_dt is None or end_dt > now_dt:
+                upcoming.append(t)
+        if upcoming:
+            cur_k = trip_identity_key(cur)
+            all_candidates = list(upcoming)
+            if all(trip_identity_key(u) != cur_k for u in all_candidates):
+                all_candidates.insert(0, cur)
         if not all_candidates:
             all_candidates = [DEFAULT_TRIP]
         return all_candidates
@@ -4350,6 +5299,15 @@ class App:
             for g in GROUPS:
                 label_short = f"{g['icon']} {g['module']} ({g['category']})"
                 self.cfg["enabled"][g["id"]] = (label_short == target_name)
+        elif choice.startswith("✔️ Abhaken:"):
+            for g in GROUPS:
+                nxt = next_open(g)
+                if nxt and f"{g['icon']} {g['module']} ({g['category']})" in choice:
+                    ok, msg = mark_exercise_done_on_disk(g, nxt)
+                    self.log(f"\n{'✅' if ok else '⚠️'} {msg}")
+                    if not ok:
+                        messagebox.showwarning("Hinweis beim Abhaken", msg)
+                    break
         else:
             for g in GROUPS:
                 tag = f"{g['icon']} {g['module']} — {g['category']}"
@@ -4390,6 +5348,120 @@ class App:
                     os.startfile(pdf)
                     break
         self.pdf_dropdown_var.set("📄 Fertiges PDF öffnen …")
+
+    # ---------- NotebookLM: 1-Klick-Schnell-Download (Lernvideos & Podcasts) ----------
+    NOTEBOOKLM_DL_TEXT = "⬇️ NotebookLM-Paket"
+
+    def _load_notebooklm_module(self):
+        """Lädt `notebooklm_media.py` erst bei Bedarf aus dem App-Ordner (kein Einfluss auf den App-Start)."""
+        try:
+            import notebooklm_media as nlm_media
+        except ImportError:
+            app_dir = os.path.dirname(os.path.abspath(__file__))
+            if app_dir not in sys.path:
+                sys.path.insert(0, app_dir)
+            import notebooklm_media as nlm_media
+        return nlm_media
+
+    def download_notebooklm_bundle(self):
+        """
+        1-Klick-Schnell-Download für NotebookLM (kostenlos, ohne API): determiniert Wofür/Wann/Themen aller
+        offenen Module, schnürt Quellskripte bzw. Gliederungen, `*_Abbildungs-Regie.md` (Abbildungs-Anweisungen
+        + Bild-Erklärungen für bessere Lernvideos), Lernblätter & Studio-Prompts als ZIP nach ~/Downloads und
+        legt den ersten Studio-Prompt in die Zwischenablage.
+        """
+        try:
+            nlm_media = self._load_notebooklm_module()
+        except Exception as e:
+            messagebox.showerror("NotebookLM-Paket", f"notebooklm_media.py konnte nicht geladen werden:\n{e}")
+            return
+        active_jobs = self.get_active_jobs()
+        if not active_jobs:
+            messagebox.showinfo("NotebookLM-Paket", "Keine offenen aktiven Module – aktuell ist kein Lernvideo/Podcast nötig.")
+            return
+        trip = self.cfg.get("current_trip") or DEFAULT_TRIP
+        allocations = dict(getattr(self, "job_allocations", None) or {})
+        btn = getattr(self, "btn_notebooklm_dl", None)
+        if btn is not None:
+            btn.configure(state="disabled", text="⏳ Paket wird geschnürt …")
+
+        def _study_scope(grp, item):
+            # WELCHE Themen? Echte offene Aufgaben (+ Teilaufgaben), passende & erledigte Vorlesungen –
+            # PDF-I/O nur hier im Hintergrund-Thread (Oberfläche & refresh() bleiben im Schnell-Modus).
+            return analyze_study_scope(grp, item, allocations.get(grp.get("id")), lambda *_a, **_k: None)
+
+        def _sheet_text(grp, item):
+            sp = main_sheet_pdf(item)
+            return pdf_plain_text(sp) if sp else ""
+
+        def _lecture_texts(grp, item, study):
+            study = study or {}
+            files = [f for f in (study.get("lecture_files") or []) if isinstance(f, str)]
+            if not files:
+                for unit in ((study.get("plan") or {}).get("relevant") or []):
+                    if isinstance(unit, dict):
+                        files.extend(f for f in (unit.get("files") or []) if isinstance(f, str))
+            # Standard-Seitenzahl wie im Rest der App: `_PDF_TEXT_CACHE` unterscheidet nicht nach max_pages, eine
+            # gekürzte Fassung bekämen sonst auch alle späteren Aufrufer derselben Folien-PDF.
+            return [pdf_plain_text(f) for f in files[:6]]
+
+        def _worker():
+            res, err = None, ""
+            try:
+                res = nlm_media.quick_export_notebooklm_bundle(
+                    trip,
+                    active_jobs,
+                    allocations=allocations,
+                    output_dir_resolver=group_output_dir,
+                    study_pdf_resolver=summary_pdf_path,
+                    study_resolver=_study_scope,
+                    sheet_text_resolver=_sheet_text,
+                    lecture_text_resolver=_lecture_texts,
+                )
+            except Exception as e:
+                err = f"{type(e).__name__}: {e}"
+            self.root.after(0, lambda: self._on_notebooklm_bundle_done(res, err))
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def _on_notebooklm_bundle_done(self, res, err):
+        btn = getattr(self, "btn_notebooklm_dl", None)
+        if btn is not None:
+            btn.configure(state="normal", text=self.NOTEBOOKLM_DL_TEXT)
+        if err or not res:
+            messagebox.showerror("NotebookLM-Paket", f"Export fehlgeschlagen:\n{err or 'Unbekannter Fehler'}")
+            return
+        clip = res.get("clipboard_text") or ""
+        if clip:
+            try:
+                self.root.clipboard_clear()
+                self.root.clipboard_append(clip)
+            except Exception:
+                pass
+        try:
+            os.startfile(res["target_dir"])
+        except Exception:
+            pass
+        scope = res.get("topic_scope") or {}
+        n_deep = len(scope.get("deep_group_ids") or [])
+        n_all = n_deep + len(scope.get("fast_group_ids") or [])
+        scope_txt = f"• 🎯 Themen aus echten Aufgaben & Vorlesungen: {n_deep}/{n_all} Modul(e)"
+        if n_deep < n_all:
+            scope_txt += " (Rest: Schnellanalyse – Blatt nicht auswertbar)"
+        copy_errors = list(res.get("copy_errors") or [])
+        if copy_errors:
+            scope_txt += f"\n• ⚠️ Nicht aktualisiert (Datei geöffnet?): {'; '.join(copy_errors[:2])}"
+        messagebox.showinfo(
+            "NotebookLM-Paket bereit",
+            f"{res.get('badge', '')}\n\n"
+            f"📁 {res['target_dir']}\n"
+            f"• {len(res.get('files') or [])} Dateien + ZIP – direkt in notebooklm.google.com hochladen\n"
+            f"• {res.get('figure_guide_count', 0)}× Abbildungs-Regie mit Bild-Erklärungen (bessere Lernvideos)\n"
+            f"• {res.get('generated_script_count', 0)} KI-Quellskript(e) · {res.get('outline_count', 0)} Gliederung(en)\n"
+            f"{scope_txt}\n\n"
+            "Der erste Studio-Prompt liegt in der Zwischenablage. Alle Prompts & die Upload-Anleitung: "
+            "00_ANLEITUNG_UND_STUDIO_PROMPTS.md",
+        )
 
     # ---------- Aktualisierung der Oberfläche ----------
     def get_active_jobs(self):
@@ -4434,6 +5506,17 @@ class App:
         trip = self.cfg.get("current_trip") or DEFAULT_TRIP
         ensure_planned_times(trip)
         self.schedule_blocks, self.job_allocations = build_study_schedule(trip, active_jobs)
+        # WANN welches NotebookLM-Video/-Podcast? Schnell-Modus (0 ms PDF-I/O): determiniert Uhrzeit-Fenster
+        # und ergänzt NUR 🎬/🎧-`chips` – Zeitplan-/Timer-Felder (kind, start_min, end_min, …) bleiben unangetastet.
+        self.notebooklm_media_specs = []
+        try:
+            nlm_media = self._load_notebooklm_module()
+            self.notebooklm_media_specs = nlm_media.determine_trip_media_plan(
+                trip, active_jobs, schedule_blocks=self.schedule_blocks, allocations=self.job_allocations
+            )
+            nlm_media.enrich_schedule_with_notebooklm(self.schedule_blocks, self.notebooklm_media_specs)
+        except Exception:
+            self.notebooklm_media_specs = []
         self.update_top_state_banner()
 
         # 2. Reise-Auswahl-Dropdown in Tab 1 aktualisieren
@@ -4486,7 +5569,7 @@ class App:
                 "rest": ("#262e39", "#313a47", "#c3cad4"),
             }.get(mode, ("#2a1a1f", "#3a1f24", "#ff9aa3"))
 
-            # Links: Badge [S3] + "12:30 Mannheim Hbf → 13:30 Karlsruhe-Durlach (60 Min.) · 🟢 pünktlich" in 1 Zeile!
+            # Links: Badge [RE 1] + "09:00 Hamburg Hbf → 10:00 Uelzen (60 Min.) · 🟢 pünktlich" in 1 Zeile!
             ctk.CTkLabel(
                 row,
                 text=tname,
@@ -4601,6 +5684,12 @@ class App:
         mod_dropdown_values.append("─── Nur 1 einzelnes Modul wählen ───")
         for grp in GROUPS:
             mod_dropdown_values.append(f"🎯 Nur: {grp['icon']} {grp['module']} ({grp['category']})")
+
+        mod_dropdown_values.append("─── Aktuelle Übung im Ordner als erledigt (☑️) abhaken ───")
+        for grp in GROUPS:
+            nxt = next_open(grp)
+            if nxt:
+                mod_dropdown_values.append(f"✔️ Abhaken: {grp['icon']} {grp['module']} ({grp['category']}) → {nxt['name']}")
 
         drop_bar = ctk.CTkFrame(self.list_frame, fg_color="transparent")
         drop_bar.pack(fill="x", pady=(0, 10))
@@ -4854,6 +5943,19 @@ class App:
                 if gid not in done_list:
                     done_list.append(gid)
                     save_config(self.cfg)
+                grp = next((g for g in GROUPS if g["id"] == gid), None)
+                nxt = next_open(grp) if grp else None
+                if grp and nxt:
+                    if messagebox.askyesno(
+                        "Übung im Ordner als erledigt (☑️) abhaken?",
+                        f"Du hast die Lernphase für „{nxt['name']}“ ({grp['module']}) abgeschlossen.\n\n"
+                        f"Soll diese Übung jetzt auch direkt im Uni-Ordner von ⬜ auf ☑️ (erledigt) umgeschaltet werden?",
+                    ):
+                        ok, msg = mark_exercise_done_on_disk(grp, nxt)
+                        self.log(f"\n{'✅' if ok else '⚠️'} {msg}")
+                        if not ok:
+                            messagebox.showwarning("Hinweis beim Abhaken", msg)
+                        self.refresh()
         new_idx = max(0, min(len(self.schedule_blocks) - 1, self.manual_block_idx + delta))
         self.select_block_in_timer(new_idx)
 
@@ -5175,7 +6277,7 @@ class App:
             fg_color="#262e39", text_color="#dde2e9", hover_color="#313a47", corner_radius=17, height=34
         ).pack(side="left", padx=6)
         ctk.CTkButton(
-            preset_frame, text="🚆 Fr. 06.11. Mannheim ➔ Ulm (3 Züge)", command=lambda: apply_preset("regio3"),
+            preset_frame, text="🚆 Beispiel: Hamburg ➔ Kassel (3 Züge)", command=lambda: apply_preset("regio3"),
             fg_color="#262e39", text_color="#dde2e9", hover_color="#313a47", corner_radius=17, height=34
         ).pack(side="left", padx=6)
         ctk.CTkButton(
@@ -5332,6 +6434,20 @@ class App:
         if self.busy:
             return
         self.save_toggles()
+
+        # PDFs werden ausschließlich für die NÄCHSTE Reise erzeugt (nicht für vergangene, nicht für spätere Fahrten)
+        prev_trip = self.cfg.get("current_trip") or DEFAULT_TRIP
+        nxt, switched = select_next_trip(self.cfg)
+        if not nxt:
+            self.log("\n⚠ Keine bevorstehende Reise gefunden – PDFs werden nur für die nächste Fahrt erstellt.\n"
+                     "   Bitte zuerst eine kommende Verbindung laden (🌐 DB-Browser oder ✏️ Editor).")
+            return
+        if switched:
+            save_config(self.cfg)
+            self.log(f"\n🔀 PDFs nur für die nächste Reise: {format_trip_dropdown_label(nxt)}\n"
+                     f"   (ausgewählt war: {format_trip_dropdown_label(prev_trip)})")
+            self.refresh()
+
         active_jobs = self.get_active_jobs()
         if not active_jobs:
             self.log("Keine offenen Übungen in den aktivierten Modulen gefunden.")
@@ -5372,11 +6488,21 @@ class App:
             md_path = os.path.splitext(out)[0] + ".md"
             mins_txt = f" (angepasst auf {alloc['minutes']} Min. in {alloc['leg_title']})" if alloc else ""
 
+            cached_md = None
             if os.path.isfile(out) and os.path.isfile(md_path) and not self.cfg["overwrite"]:
-                self.log(f"\n✓ {grp['icon']} {grp['module']}: „{item['name']}“ bereits vorhanden – binde in Reise-Mappe ein.")
                 try:
                     with open(md_path, "r", encoding="utf-8") as f:
-                        md = f.read()
+                        cached_md = f.read()
+                except Exception:
+                    cached_md = None
+                if cached_md is not None and not cached_summary_matches(cached_md, alloc):
+                    self.log(f"\n♻️ {grp['icon']} {grp['module']}: „{item['name']}“ vorhanden, aber für ein anderes Zeitbudget/"
+                             f"altes Format erstellt – wird neu passend zur Fahrt erzeugt.")
+                    cached_md = None
+            if cached_md is not None:
+                self.log(f"\n✓ {grp['icon']} {grp['module']}: „{item['name']}“ bereits vorhanden – binde in Reise-Mappe ein.")
+                try:
+                    md = cached_md
                     module_results.append((grp, item, md, alloc))
                     if is_phone_memo:
                         phone_pdf = phone_memo_pdf_path(trip, grp)
@@ -5391,6 +6517,9 @@ class App:
             try:
                 md, pid = summarize(self.cfg, grp, item, self.log, allocation=alloc)
                 prov_name = names.get(pid, pid)
+                md, fix_note = ensure_render_clean(self.cfg, md, self.log)
+                prov_name += fix_note
+                md = md.rstrip() + summary_meta_comment(alloc)
                 write_pdf(md, out, grp, prov_name, allocation=alloc)
                 if is_phone_memo:
                     phone_pdf = phone_memo_pdf_path(trip, grp)
@@ -5422,8 +6551,206 @@ class App:
         except Exception as e:
             self.log(f"   ⚠ Fehler bei Apple-Kalenderdatei (.ics): {e}")
 
+        # 🎬/🎧 NotebookLM-Quellskripte zuletzt – Lernblätter, Reise-Mappe & Kalender warten nie auf diese KI-Läufe.
+        if self.cfg.get("notebooklm_scripts", True):
+            try:
+                self.generate_notebooklm_sources(
+                    self.cfg, trip, active_jobs, schedule_blocks, allocations, self.log, self._load_notebooklm_module()
+                )
+            except Exception as e:
+                self.log(f"\n⚠ NotebookLM-Quellskripte übersprungen: {e}")
+
         self.log(f"\nFertig: {ok} von {len(jobs_to_process)} Modul(en) bereit für die Fahrt. Gute & entspannte Reise! 🚆")
         self.root.after(0, self.finish)
+
+    # ---------- NotebookLM: Long-Form-Quellskripte über die KI-Kaskade (keine kostenpflichtige API nötig) ----------
+    NOTEBOOKLM_PROVIDER_NAMES = {
+        "agy_cli": "Gemini 4 Argon", "gemini_cli": "Gemini CLI", "gemini_api": "Gemini API",
+        "claude_cli": "Claude CLI", "claude_api": "Claude API",
+    }
+
+    @staticmethod
+    def notebooklm_scope_resolvers(allocations):
+        """WELCHE Themen? Resolver für echte offene Aufgaben (+ Teilaufgaben), Blatt-Text & passende Vorlesungsfolien."""
+        allocations = dict(allocations or {})
+
+        def _study_scope(grp, item):
+            return analyze_study_scope(grp, item, allocations.get(grp.get("id")), lambda *_a, **_k: None)
+
+        def _sheet_text(grp, item):
+            sp = main_sheet_pdf(item)
+            return pdf_plain_text(sp) if sp else ""
+
+        def _lecture_texts(grp, item, study):
+            study = study or {}
+            files = [f for f in (study.get("lecture_files") or []) if isinstance(f, str)]
+            if not files:
+                for unit in ((study.get("plan") or {}).get("relevant") or []):
+                    if isinstance(unit, dict):
+                        files.extend(f for f in (unit.get("files") or []) if isinstance(f, str))
+            # Standard-Seitenzahl wie im Rest der App: `_PDF_TEXT_CACHE` unterscheidet nicht nach max_pages, eine
+            # gekürzte Fassung bekämen sonst auch alle späteren Aufrufer derselben Folien-PDF.
+            return [pdf_plain_text(f) for f in files[:6]]
+
+        return _study_scope, _sheet_text, _lecture_texts
+
+    @staticmethod
+    def run_ai_prompt_cascade(cfg, prompt_for, names, workdir, log, min_chars=200):
+        """Dieselbe KI-Kaskade wie `summarize()`, aber mit frei gebautem Prompt `prompt_for(file_names, use_at_refs)`."""
+        avail = [p[0] for p in detect_providers(cfg) if p[2]]
+        order = avail if cfg.get("provider", "auto") == "auto" else [cfg["provider"]]
+        if not order:
+            raise RuntimeError("Keine KI verfügbar. Bitte in den Einstellungen Gemini anmelden oder einen Schlüssel eintragen.")
+        errors = []
+        for pid in order:
+            try:
+                if pid == "agy_cli":
+                    agy_prompt = prompt_for(names, True)
+                    if len(agy_prompt) > 30000:
+                        # agy erhält den Prompt als Argument – Windows-Kommandozeile max. 32 767 Zeichen (WinError 206).
+                        # Lange Prompts (z. B. Nachbesserung mit vollständigem Entwurf) daher als @-Datei übergeben.
+                        with open(os.path.join(workdir, "00_ARBEITSAUFTRAG.md"), "w", encoding="utf-8") as f:
+                            f.write(agy_prompt)
+                        agy_prompt = ("Lies die vollständige Arbeitsanweisung in @00_ARBEITSAUFTRAG.md und befolge sie "
+                                      "exakt. Gib ausschließlich das dort geforderte Markdown aus.")
+                    md = summarize_agy_cli(cfg, agy_prompt, workdir, log)
+                elif pid == "gemini_cli":
+                    md = summarize_gemini_cli(cfg, prompt_for(names, True), workdir, log)
+                elif pid == "claude_cli":
+                    md = summarize_claude_cli(cfg, prompt_for(names, False), workdir, log)
+                elif pid == "gemini_api":
+                    md = summarize_gemini_api(cfg, prompt_for(names, False), workdir, names, log)
+                elif pid == "claude_api":
+                    md = summarize_claude_api(cfg, prompt_for(names, False), workdir, names, log)
+                else:
+                    continue
+                if len((md or "").strip()) < min_chars:
+                    raise RuntimeError("Antwort zu kurz.")
+                return md, pid
+            except Exception as e:
+                errors.append(f"{pid}: {e}")
+                log(f"   ⚠ {pid} fehlgeschlagen – versuche nächste KI …")
+        raise RuntimeError("Alle KIs fehlgeschlagen:\n" + "\n".join(errors))
+
+    @staticmethod
+    def generate_notebooklm_sources(cfg, trip, active_jobs, schedule_blocks, allocations, log, nlm):
+        """
+        Erzeugt pro determiniertem 🎬 Lernvideo / 🎧 Podcast ein detailliertes Long-Form-Quellskript (.md + .pdf mit
+        Abbildungs-Anweisungen & Bild-Erklärungen) + Studio-Prompt in `group_output_dir(grp)` – genau dort holt
+        „⬇️ NotebookLM-Paket“ sie ab (sonst Gliederung). WOFÜR/WANN/WELCHE Themen: `determine_trip_media_plan` im
+        Tiefen-Modus (echte offene Aufgaben, passende & erledigte Vorlesungen). Skripte mit unverändertem Stoff-Scope
+        werden wiederverwendet, Skripte unter dem Qualitäts-Gate nie gespeichert. Zum Schluss liegt ein
+        upload-fertiges Paket (+ ZIP) in `OUTPUT_ROOT/NotebookLM (<Datum>)/`.
+        """
+        stats = {"generated": 0, "cached": 0, "rejected": 0, "failed": 0, "bundle_dir": "", "specs": []}
+        jobs = [(g, it) for (g, it) in (active_jobs or []) if g and it]
+        if not jobs:
+            return stats
+        study_r, sheet_r, lecture_r = App.notebooklm_scope_resolvers(allocations)
+        scope = nlm.collect_topic_scope_maps(
+            jobs, study_resolver=study_r, sheet_text_resolver=sheet_r, lecture_text_resolver=lecture_r
+        )
+        specs = nlm.determine_trip_media_plan(
+            trip, jobs, schedule_blocks=schedule_blocks, allocations=allocations,
+            study_map=scope["study_map"] or None, text_map=scope["text_map"] or None,
+        )
+        stats["specs"] = specs
+        if not specs:
+            log("\n🎧 NotebookLM: Für diese Fahrt ist kein Lernvideo/Podcast nötig.")
+            return stats
+        log(f"\n🎬 NotebookLM-Quellskripte ({nlm.summarize_media_plan(specs)['badge']}) – kostenlos über deine KI, "
+            "da NotebookLM keine freie API hat:")
+        job_by_gid = {}
+        for grp, item in jobs:
+            job_by_gid.setdefault(grp.get("id"), (grp, item))
+        overwrite = bool(cfg.get("overwrite"))
+        try:
+            max_rev = max(0, int(cfg.get("notebooklm_max_revisions", 1)))
+        except (TypeError, ValueError):
+            max_rev = 1
+        for spec in specs:
+            gid = spec.get("group_id")
+            if gid not in job_by_gid:
+                continue
+            grp, item = job_by_gid[gid]
+            study = scope["study_map"].get(gid)
+            out_dir = group_output_dir(grp)
+            for kind in [k for k in (spec.get("formats") or []) if k in ("video", "podcast")]:
+                tag = "🎬 Lernvideo" if kind == "video" else "🎧 Podcast"
+                icon = grp.get("icon", "📚")
+                mins = spec.get("video_minutes" if kind == "video" else "podcast_minutes") or spec.get("target_minutes") or "?"
+                scope_hash = nlm.notebooklm_script_scope_hash(grp, item, spec, study)
+                cached_md = None if overwrite else nlm.load_cached_notebooklm_script(out_dir, item.get("name"), kind, scope_hash)
+                if cached_md:
+                    stats["cached"] += 1
+                    log(f"   ✓ {icon} {tag}-Skript „{item.get('name')}“ ist aktuell – wird wiederverwendet.")
+                    # Abgebrochener Lauf / gesperrte Alt-PDF: fehlende oder veraltete PDF-Fassung ohne KI nachrendern
+                    cached_paths = nlm.notebooklm_file_paths(out_dir, item.get("name"), kind)
+                    if not nlm.notebooklm_pdf_is_current(cached_paths):
+                        try:
+                            write_pdf(cached_md, cached_paths["pdf"], grp, f"NotebookLM-{tag[2:]} (wiederverwendet)")
+                            log("     ↳ Fehlende/veraltete PDF-Fassung neu erstellt.")
+                        except Exception as e:
+                            log(f"   ⚠ PDF-Fassung nicht erstellt ({e}) – die .md-Datei ist direkt hochladbar.")
+                    continue
+                files = collect_files(item)
+                if not files:
+                    stats["failed"] += 1
+                    log(f"   ⚠ {icon} {tag}: keine Quelldateien zu „{item.get('name')}“ – Paket nutzt die Gliederung.")
+                    continue
+                log(f"   ▶ {icon} {tag}-Skript (~{mins} Min.) für „{item.get('name')}“ …")
+                workdir = tempfile.mkdtemp(prefix="entspannt_reisen_nlm_")
+                try:
+                    st = dict(study or {})
+                    names = stage_files(files, workdir)
+                    st["lecture_names"] = stage_files(st.get("lecture_files") or [], workdir, prefix="VL")
+                    names = names + st["lecture_names"]
+                    res = nlm.generate_notebooklm_longform_script(
+                        grp, item, spec, kind,
+                        ai_call=lambda prompt_for: App.run_ai_prompt_cascade(cfg, prompt_for, names, workdir, log),
+                        study=st,
+                        print_rules=PRINT_FORMAT_RULES,
+                        max_revisions=max_rev,
+                        render_fix=lambda md: ensure_render_clean(cfg, md, log),
+                        log=log,
+                        scope_hash=scope_hash,
+                    )
+                    rep = res.get("report") or {}
+                    if not res.get("accepted"):
+                        stats["rejected"] += 1
+                        issues = "; ".join(list(rep.get("issues") or [])[:3]) or "Qualitäts-Gate nicht bestanden"
+                        log(f"   ⚠ Nicht gespeichert (Score {rep.get('score', 0)}): {issues} – Paket nutzt die Gliederung.")
+                        continue
+                    paths = nlm.save_notebooklm_script_files(
+                        out_dir, item.get("name"), kind, res["md"], res.get("studio_prompt", "")
+                    )
+                    prov = App.NOTEBOOKLM_PROVIDER_NAMES.get(res.get("provider"), res.get("provider") or "KI")
+                    try:
+                        write_pdf(res["md"], paths["pdf"], grp, f"{prov}{res.get('fix_note', '')} · NotebookLM-{tag[2:]}")
+                    except Exception as e:
+                        log(f"   ⚠ PDF-Fassung nicht erstellt ({e}) – die .md-Datei ist direkt hochladbar.")
+                    stats["generated"] += 1
+                    log(f"   ✅ {os.path.basename(paths['md'])} (Score {rep.get('score', '?')}, "
+                        f"{res.get('revisions', 0)} Nachbesserung(en))")
+                except Exception as e:
+                    stats["failed"] += 1
+                    log(f"   ❌ {tag}-Skript fehlgeschlagen: {e} – Paket nutzt die Gliederung.")
+                finally:
+                    shutil.rmtree(workdir, ignore_errors=True)
+        try:
+            bundle = nlm.quick_export_notebooklm_bundle(
+                trip, jobs, allocations=allocations, output_dir_resolver=group_output_dir,
+                study_pdf_resolver=summary_pdf_path, target_dir=nlm.notebooklm_bundle_dir(OUTPUT_ROOT, trip),
+                create_zip=True, open_folder=False, media_specs=specs,
+            )
+            stats["bundle_dir"] = bundle.get("target_dir") or ""
+            for err in (bundle.get("copy_errors") or [])[:3]:
+                log(f"   ⚠ Nicht aktualisiert (Datei geöffnet?): {err}")
+            log(f"   📦 Upload-Paket: {stats['bundle_dir']} ({bundle.get('generated_script_count', 0)} KI-Quellskript(e), "
+                f"{bundle.get('outline_count', 0)} Gliederung(en)) – oder 1 Klick auf „⬇️ NotebookLM-Paket“.")
+        except Exception as e:
+            log(f"   ⚠ NotebookLM-Upload-Paket nicht erstellt: {e}")
+        return stats
 
     def finish(self):
         self.busy = False
