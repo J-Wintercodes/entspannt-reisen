@@ -79,5 +79,9 @@ python -m pytest
 - Fächer und Ordnernamen sind auf ein bestimmtes Semester zugeschnitten (`GROUPS` in `EntspanntReisen.pyw`).
 - Die Bahn-Schnittstellen sind nicht für Dritte dokumentiert und können sich ändern.
 
-Privates Projekt ohne Verbindung zur Deutschen Bahn. Die Schriften „DB Screen“
-und die Marke gehören der Deutschen Bahn AG.
+## Schrift
+
+Die Oberfläche nutzt [Fira Sans](https://github.com/mozilla/Fira) unter der
+[SIL Open Font License](fonts/OFL.txt).
+
+Privates Projekt ohne Verbindung zur Deutschen Bahn.

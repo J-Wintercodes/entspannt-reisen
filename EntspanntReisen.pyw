@@ -92,73 +92,36 @@ ROOT = os.path.dirname(os.path.abspath(__file__))
 if not os.path.exists(os.path.join(ROOT, "Marketing [V] (HWS 2026)")):
     ROOT = LOCAL_PATHS.get("root") or ROOT
 
-FONTS_DIR = os.path.join(ROOT, "fonts")
+FONTS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fonts")
 
 
-def init_db_fonts():
-    """Lädt und registriert die originalen Schriften der Deutschen Bahn (DB Screen Head & DB Screen Sans)."""
+def init_fonts():
+    """Registriert die mitgelieferte Schrift Fira Sans (OFL) nur für diesen Prozess. Fehlt sie, gilt Segoe UI."""
     f_head = "Segoe UI"
     f_body = "Segoe UI"
     try:
-        os.makedirs(FONTS_DIR, exist_ok=True)
-        needed = {
-            "DBScreenHead-900.ttf": ("DBScreenHead", "900"),
-            "DBScreenSans-700.ttf": ("DBScreenSans", "700"),
-            "DBScreenSans-400.ttf": ("DBScreenSans", "400"),
-        }
-        missing = [fn for fn in needed if not os.path.isfile(os.path.join(FONTS_DIR, fn))]
-        if missing:
-            try:
-                from fontTools.ttLib import TTFont
-                import urllib.request
-                import base64
-                url = "https://www.bahn.de/.resources/bahn-common-light/webresources/css/main-DMnPTxpq.css"
-                req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-                css = urllib.request.urlopen(req, timeout=8).read().decode("utf-8", errors="ignore")
-                for ff in re.findall(r'@font-face\s*\{([^}]+)\}', css):
-                    nm = re.search(r'font-family:\s*([^;]+)', ff)
-                    wm = re.search(r'font-weight:\s*([^;]+)', ff)
-                    bm = re.search(r'base64,([A-Za-z0-9+/=]+)', ff)
-                    if nm and bm:
-                        fam = nm.group(1).strip().replace("'", "").replace('"', '')
-                        w = wm.group(1).strip() if wm else "400"
-                        fname = f"{fam}-{w}.ttf"
-                        if fname in needed:
-                            wpath = os.path.join(FONTS_DIR, f"{fam}-{w}.woff2")
-                            tpath = os.path.join(FONTS_DIR, fname)
-                            with open(wpath, "wb") as wf:
-                                wf.write(base64.b64decode(bm.group(1)))
-                            tt = TTFont(wpath)
-                            tt.flavor = None
-                            tt.save(tpath)
-            except Exception:
-                pass
-
         if os.name == "nt":
-            import ctypes
             FR_PRIVATE = 0x10
             for fn in os.listdir(FONTS_DIR):
                 if fn.endswith(".ttf"):
                     ctypes.windll.gdi32.AddFontResourceExW(os.path.join(FONTS_DIR, fn), FR_PRIVATE, 0)
 
         import tkinter.font as tkfont
-        # Create a hidden dummy root if needed to query families
+        # Schriftfamilien lassen sich nur über ein (verstecktes) Fenster abfragen
         _t = tk.Tk()
         _t.withdraw()
         fams = tkfont.families(_t)
         _t.destroy()
-        if "DB Screen Head Black" in fams:
-            f_head = "DB Screen Head Black"
-        elif "DB Screen Sans" in fams:
-            f_head = "DB Screen Sans"
-        if "DB Screen Sans" in fams:
-            f_body = "DB Screen Sans"
+        if "Fira Sans" in fams:
+            f_head = f_body = "Fira Sans"
+        if "Fira Sans Black" in fams:
+            f_head = "Fira Sans Black"
     except Exception:
         pass
     return f_head, f_body
 
 
-FONT_HEAD, FONT_BODY = init_db_fonts()
+FONT_HEAD, FONT_BODY = init_fonts()
 
 OUTPUT_ROOT = os.path.join(ROOT, "Entspannt Reisen")
 CONFIG_PATH = os.path.join(ROOT, ".entspannt_reisen.json")
